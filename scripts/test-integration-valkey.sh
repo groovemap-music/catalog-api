@@ -8,7 +8,7 @@ set -euo pipefail
 
 label="gm-catalog-api-valkey-it"
 valkey_image="${VALKEY_INTEGRATION_IMAGE:-valkey/valkey:9.1.2-alpine@sha256:48332870af354a799964c0012ae1194a0bf2bf894eb508f945810596dc2d8d11}"
-postgres_image="${POSTGRES_INTEGRATION_IMAGE:-postgres:18-alpine@sha256:d3e1620b530c944afa6e887d22eb899824da68e19c52024bf98f5220c88a65b2}"
+postgres_image="${POSTGRES_INTEGRATION_IMAGE:-postgres:19-alpine@sha256:cac45fb483caee3668946088a1c0532db89d5285c28dbfeac889b4068296e06f}"
 
 if ! docker info >/dev/null 2>&1; then
     echo "docker is unavailable; skipping the opt-in Valkey integration tests" >&2

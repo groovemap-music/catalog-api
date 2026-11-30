@@ -67,8 +67,8 @@ That is not evidence about production quality in either direction.
 
 ## Latency
 
-Measured on the integration tier (`scripts/test-integration.sh`) against
-`postgres:18-alpine@sha256:d3e1620b530c944afa6e887d22eb899824da68e19c52024bf98f5220c88a65b2`
+Measured on the integration tier (`scripts/test-integration.sh`) before it moved to PostgreSQL 19,
+against the then-pinned `postgres:18-alpine@sha256:d3e1620b530c944afa6e887d22eb899824da68e19c52024bf98f5220c88a65b2`
 (PostgreSQL 18.6, no pgvector), on a developer laptop, 100,000 artists x K=50, 2,000 sampled
 reads after warm-up, via `tests/test_similar_precomputed_integration.py`:
 
@@ -81,9 +81,9 @@ The second row excludes HTTP, auth, rate limiting, the identity check, and the a
 is not the full-endpoint p95. The fused path additionally runs the heuristic's graph queries and
 is dominated by them; it was not given a latency figure here.
 
-**This is not a PostgreSQL 19 measurement.** The integration tier pins PostgreSQL 18, and no
-official PostgreSQL 19 GA image exists yet. The bead's p95 criterion is therefore open: re-measure
-on PG19 GA by pointing `POSTGRES_INTEGRATION_IMAGE` at it and rerunning `just test-integration`.
+**This is not a PostgreSQL 19 measurement.** The table above was taken on PostgreSQL 18.6. The
+integration tier now pins the official PostgreSQL 19 GA image, so the bead's p95 criterion is open:
+re-measure on that pin by rerunning `just test-integration` and timing the same reads.
 
 The tables come from the pinned `groovemap-database-schema` revision (the compact per-artist
 contract, gm-database-schema-hqjp), applied by `create_postgres_schema`. Because the image
