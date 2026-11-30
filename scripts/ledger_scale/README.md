@@ -7,7 +7,7 @@ This is the stand-in until one does.
 
 | File | What it is |
 | --- | --- |
-| `compose.yaml` | A throwaway PostgreSQL 18, compose project `gm-ledger-scale`, on one named volume |
+| `compose.yaml` | A throwaway PostgreSQL 19, compose project `gm-ledger-scale`, on one named volume |
 | `seed.sql` | The generator: `psql -v scale=<s> -f seed.sql` fills the ledger's tables at `s` × loj9 |
 | `../ledger_scale.py` | The harness: loj9's figures for the seeded catalog, then `EXPLAIN (ANALYZE, BUFFERS)` and repeated timings for every route case |
 
