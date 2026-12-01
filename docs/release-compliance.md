@@ -56,6 +56,13 @@ use the ordinary `pull_request` event and the same `required` job, commands, and
 every other pull request. The release callers retain the supported `prepare-image-command`
 interface so both public library wheels are built into the local image context.
 
+Both release callers publish a `linux/amd64` and `linux/arm64` image index, building each
+platform on a native runner. Those image jobs run only the setup command and
+`prepare-image-command`, not the release command, so each preparation command must stage every
+generated file its Dockerfile copies: `just prepare-image-inputs` (the service wheel and the
+public library wheels) for the runtime image, and `just prepare-private-wheels` for the
+performance image.
+
 ## Publication boundary
 
 The tag workflow is dormant until a separately approved `v*` tag exists. Repository visibility,

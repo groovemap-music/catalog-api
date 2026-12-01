@@ -76,7 +76,11 @@ audit:
 prepare-private-wheels:
     bash scripts/prepare-runtime-wheel.sh
 
-image: build prepare-private-wheels
+# Stage everything the runtime Dockerfile copies from outside tracked source. The release
+# workflow's multi-platform image jobs run only `setup` before this, never the release command.
+prepare-image-inputs: build prepare-private-wheels
+
+image: prepare-image-inputs
     bash scripts/build-image.sh
     docker run --rm --entrypoint /app/.venv/bin/python catalog-api:local -c 'import api.api; import api.config'
     test "$(docker run --rm --entrypoint /usr/bin/id catalog-api:local -u):$(docker run --rm --entrypoint /usr/bin/id catalog-api:local -g)" = "1000:1000"

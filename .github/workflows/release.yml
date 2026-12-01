@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   release:
-    uses: groovemap-music/automation/.github/workflows/reusable-release.yml@9c0473aa7042f4cd78939d4a4e8254af879c501d
+    uses: groovemap-music/automation/.github/workflows/reusable-release.yml@63ea12036e3200aaf25c4816499f921ceeb76ffb
     with:
       repository-name: catalog-api
       setup-command: just setup
@@ -24,10 +24,11 @@ jobs:
         dist/provenance.json
       artifact-variant: primary
       publish-image: true
-      prepare-image-command: just prepare-private-wheels
+      platforms: linux/amd64,linux/arm64
+      prepare-image-command: just prepare-image-inputs
 
   release-performance:
-    uses: groovemap-music/automation/.github/workflows/reusable-release.yml@9c0473aa7042f4cd78939d4a4e8254af879c501d
+    uses: groovemap-music/automation/.github/workflows/reusable-release.yml@63ea12036e3200aaf25c4816499f921ceeb76ffb
     with:
       repository-name: catalog-api
       setup-command: just setup
@@ -40,5 +41,6 @@ jobs:
       artifact-variant: performance
       publish-image: true
       image-variant: performance
+      platforms: linux/amd64,linux/arm64
       dockerfile: performance/Dockerfile
       prepare-image-command: just prepare-private-wheels
