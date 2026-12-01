@@ -16,10 +16,14 @@ build_date="$(git -C "${repo_root}" show -s --format=%cI "${vcs_ref}")"
 build_version="$(uv version --short)"
 docker_config="$(mktemp -d)"
 trap 'rm -rf "${docker_config}"' EXIT
+# Credential-free config that still lets the CLI find buildx (see the helper's header).
+bash "${repo_root}/scripts/write-isolated-docker-config.sh" "${docker_config}"
 active_context="$(docker context ls --format '{{if .Current}}{{.Name}}{{end}}' | sed -n '1p')"
 docker_host="$(docker context inspect "${active_context}" --format '{{.Endpoints.docker.Host}}')"
 
-DOCKER_HOST="${docker_host}" docker --config "${docker_config}" build \
+# Fail loudly if the isolated config cannot see buildx, rather than falling back to a legacy build.
+docker --config "${docker_config}" buildx version >/dev/null
+DOCKER_HOST="${docker_host}" docker --config "${docker_config}" buildx build --load \
   --file "${dockerfile}" \
   --build-arg "BUILD_DATE=${build_date}" \
   --build-arg "BUILD_VERSION=${build_version}" \
