@@ -11,7 +11,7 @@ from api.config import DEFAULT_DISCOGS_USER_AGENT, ApiConfig
 
 ROOT = Path(__file__).parent.parent
 AUTOMATION_CI_REVISION = "9c0473aa7042f4cd78939d4a4e8254af879c501d"
-AUTOMATION_RELEASE_REVISION = "9c0473aa7042f4cd78939d4a4e8254af879c501d"
+AUTOMATION_RELEASE_REVISION = "63ea12036e3200aaf25c4816499f921ceeb76ffb"
 PYTHON_LIBRARIES_REVISION = "c440b6f8c23850ab20eb2851d4603cb63a58ce91"
 
 
@@ -122,9 +122,9 @@ def test_release_callers_pin_distinct_artifacts_and_repository_named_images() ->
         "release-performance": "catalog-api-v0.1.0-performance",
     }
     artifact_identities: set[str] = set()
-    for name, artifact_variant, image_variant in (
-        ("release", "primary", None),
-        ("release-performance", "performance", "performance"),
+    for name, artifact_variant, image_variant, prepare_image_command in (
+        ("release", "primary", None, "just prepare-image-inputs"),
+        ("release-performance", "performance", "performance", "just prepare-private-wheels"),
     ):
         job = jobs[name]
         assert isinstance(job, dict)
@@ -138,6 +138,9 @@ def test_release_callers_pin_distinct_artifacts_and_repository_named_images() ->
         artifact_identities.add(artifact_identity)
         assert inputs["release-command"] == "just release-dry-run"
         assert inputs["publish-image"] is True
+        assert inputs["platforms"] == "linux/amd64,linux/arm64"
+        assert "arm64-runner" not in inputs
+        assert inputs["prepare-image-command"] == prepare_image_command
         if image_variant is None:
             assert "image-variant" not in inputs
         else:
@@ -160,6 +163,16 @@ def test_release_callers_pin_distinct_artifacts_and_repository_named_images() ->
     pyproject = (ROOT / "pyproject.toml").read_text()
     assert "https://github.com/groovemap-music/python-libraries.git" in pyproject
     assert PYTHON_LIBRARIES_REVISION in pyproject
+
+
+def test_primary_image_preparation_stages_every_generated_dockerfile_input() -> None:
+    # The reusable workflow's multi-platform image job runs only the setup and image
+    # preparation commands, so preparation cannot rely on anything the release command built.
+    justfile = (ROOT / "Justfile").read_text()
+    assert re.search(r"^prepare-image-inputs: build prepare-private-wheels$", justfile, re.MULTILINE)
+    assert re.search(r"^image: prepare-image-inputs$", justfile, re.MULTILINE)
+    assert "COPY dist/groovemap_catalog_api-*.whl" in (ROOT / "Dockerfile").read_text()
+    assert "COPY dist/" not in (ROOT / "performance" / "Dockerfile").read_text()
 
 
 def test_no_reduced_dependency_or_legacy_automation_path_exists() -> None:
