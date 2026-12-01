@@ -19,6 +19,7 @@ from unittest.mock import patch
 import pytest
 import pytest_asyncio
 import valkey.asyncio as aiovalkey
+from starlette.requests import Request
 
 import api.routers.explore as explore_router
 from api import cache_budget
@@ -54,6 +55,12 @@ async def valkey(container: Container) -> AsyncIterator[Any]:
         yield client
     finally:
         await client.aclose()
+
+
+def _handler(route: str) -> Any:
+    """The route handler under its rate limiter: a walk is far past the per-caller limit, which has its own tests."""
+    inner = getattr(explore_router, route).__wrapped__
+    return functools.partial(inner, Request({"type": "http", "headers": [], "client": ("127.0.0.1", 1234), "method": "GET", "path": "/"}))
 
 
 async def _keys(client: Any, prefix: str) -> list[str]:
@@ -106,7 +113,7 @@ async def test_the_routes_stay_bounded_and_answer_the_same(valkey: Any, route: s
             return {"id": name, "name": name, "release_count": 5, "label_count": 2, "alias_count": 1}
         return [{"year": 2000, "count": 5}]  # one cost for every name, so none is heavy enough to displace another
 
-    handler = getattr(explore_router, route)
+    handler = _handler(route)
     names = [f"Name {i}" for i in range(WALK)]
 
     async def walk(client: Any) -> list[bytes]:
@@ -220,7 +227,7 @@ async def test_the_routes_walk_of_cheap_names_leaves_heavy_names_cacheable(
             return {"id": name, "name": name, "release_count": releases, "label_count": 2, "alias_count": 1}
         return [{"year": 2000, "count": releases}]
 
-    handler = getattr(explore_router, route)
+    handler = _handler(route)
     with (
         patch.object(explore_router, "_neo4j_driver", object()),
         patch.object(explore_router, "_valkey", valkey),
