@@ -16,8 +16,7 @@ BASH = shutil.which("bash")
 DOCKER = shutil.which("docker")
 
 FAKE_PLUGIN_METADATA = (
-    '{"SchemaVersion":"0.1.0","Vendor":"GrooveMap Test","Version":"0.0.1",'
-    '"ShortDescription":"fake CLI plugin for discovery tests"}'
+    '{"SchemaVersion":"0.1.0","Vendor":"GrooveMap Test","Version":"0.0.1","ShortDescription":"fake CLI plugin for discovery tests"}'
 )
 FAKE_PLUGIN = f"""#!/bin/sh
 if [ "$1" = "docker-cli-plugin-metadata" ]; then
@@ -46,8 +45,9 @@ def _environment(home: Path) -> dict[str, str]:
 
 def test_build_script_isolates_config_through_helper_and_names_buildx() -> None:
     assert 'write-isolated-docker-config.sh" "${docker_config}"' in BUILD_SCRIPT
+    assert 'docker --config "${docker_config}" buildx version >/dev/null' in BUILD_SCRIPT
     assert 'docker --config "${docker_config}" buildx build --load' in BUILD_SCRIPT
-    assert "docker --config \"${docker_config}\" build \\" not in BUILD_SCRIPT
+    assert 'docker --config "${docker_config}" build \\' not in BUILD_SCRIPT
 
 
 def test_isolated_config_carries_only_the_operator_plugin_dir(tmp_path: Path) -> None:

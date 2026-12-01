@@ -21,7 +21,8 @@ bash "${repo_root}/scripts/write-isolated-docker-config.sh" "${docker_config}"
 active_context="$(docker context ls --format '{{if .Current}}{{.Name}}{{end}}' | sed -n '1p')"
 docker_host="$(docker context inspect "${active_context}" --format '{{.Endpoints.docker.Host}}')"
 
-# buildx is named explicitly so a missing plugin fails here, not in a silent legacy build.
+# Fail loudly if the isolated config cannot see buildx, rather than falling back to a legacy build.
+docker --config "${docker_config}" buildx version >/dev/null
 DOCKER_HOST="${docker_host}" docker --config "${docker_config}" buildx build --load \
   --file "${dockerfile}" \
   --build-arg "BUILD_DATE=${build_date}" \
