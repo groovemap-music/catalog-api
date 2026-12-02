@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented here by Commitizen.
 
+## v0.17.0 (2026-12-01)
+
+### Release notes
+
+This release publishes a `linux/amd64` and `linux/arm64` image index for each release image, and the release workflow attests that index. Operators should pin the index digest, not a per-platform digest, when deploying.
+
+### Fix
+
+- **image**: fail loudly when the isolated docker config cannot see buildx
+- **image**: keep buildx discoverable in the credential-isolated docker config
+
 ## v0.16.1 (2026-11-16)
 
 ### Release notes
