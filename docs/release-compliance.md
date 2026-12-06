@@ -41,7 +41,13 @@ flowchart TD
 - `just secret-scan` is the narrow gitleaks capability used by both local and shared CI gates.
 - `just check` runs formatting, linting, contract checks, type checks, the non-integration test
   suite with coverage, secret scans, wheel construction, installed-wheel smoke tests,
-  dependency-license policy, and version checks.
+  dependency-license policy, version checks, and publication hygiene
+  (`just hygiene --base origin/main`).
+- `just hygiene` is the repository extension for CI's publication-hygiene step: the recipe from
+  automation's [Run publication hygiene locally](https://github.com/groovemap-music/automation/blob/main/docs/interfaces.md#run-publication-hygiene-locally),
+  copied unchanged. It runs the script at the commit that `.github/workflows/ci.yml` pins
+  `reusable-ci.yml` to. `just setup` fetches that script (`just hygiene --fetch`), and `just check`
+  runs it offline. After a pin change, run `just setup` again; until then the recipe exits `2`.
 - `just audit` checks the locked environment for known vulnerabilities.
 - `just coverage` produces `coverage.xml`, which CI always retains and uploads to Codecov.
 - `just image` and `just performance-image` build the repository-named local images from a clean
