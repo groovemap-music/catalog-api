@@ -482,11 +482,49 @@ class TestDiscogsOAuthEndpoints:
         mock_cur: AsyncMock,
         auth_headers: dict[str, str],
     ) -> None:
-        """When Discogs keys are not in app_config, returns 503."""
+        """When Discogs keys are not in app_config, returns 503 and logs why."""
+        from structlog.testing import capture_logs
+
         mock_cur.fetchone.return_value = None  # no config rows
 
-        response = test_client.get("/api/oauth/authorize/discogs", headers=auth_headers)
+        with capture_logs() as captured:
+            response = test_client.get("/api/oauth/authorize/discogs", headers=auth_headers)
         assert response.status_code == 503
+        assert response.json()["detail"] == ("Discogs app credentials not configured. Ask an admin to run catalog-setup on the API container.")
+
+        events = [e for e in captured if e.get("alert") == "discogs_app_credentials_not_configured"]
+        assert len(events) == 1
+        assert events[0]["log_level"] == "error"
+        assert events[0]["event"] == "❌ Discogs app credentials not configured — run catalog-setup"
+        assert events[0]["user_id"] == TEST_USER_ID
+
+    def test_verify_discogs_no_credentials_503(
+        self,
+        test_client: TestClient,
+        mock_cur: AsyncMock,
+        auth_headers: dict[str, str],
+    ) -> None:
+        """When Discogs keys are not in app_config, verify returns 503 and logs why."""
+        from structlog.testing import capture_logs
+
+        mock_cur.fetchall.return_value = []  # no config rows
+
+        with capture_logs() as captured:
+            response = test_client.post(
+                "/api/oauth/verify/discogs",
+                headers=auth_headers,
+                json={"state": "tok", "oauth_verifier": "verif"},
+            )
+        assert response.status_code == 503
+        assert response.json()["detail"] == "Discogs app credentials not configured"
+
+        events = [e for e in captured if e.get("alert") == "discogs_app_credentials_not_configured"]
+        assert len(events) == 1
+        assert events[0]["log_level"] == "error"
+        assert events[0]["event"] == "❌ Discogs app credentials not configured — run catalog-setup"
+        assert events[0]["user_id"] == TEST_USER_ID
+        # No credential material may appear in the log entry.
+        assert "consumer" not in str(events[0]).lower()
 
     def test_authorize_discogs_success(
         self,

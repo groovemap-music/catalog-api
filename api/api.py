@@ -670,6 +670,11 @@ async def authorize_discogs(
         ) from None
 
     if not consumer_key or not consumer_secret:
+        logger.error(
+            "❌ Discogs app credentials not configured — run catalog-setup",
+            alert="discogs_app_credentials_not_configured",
+            user_id=current_user.get("sub"),
+        )
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Discogs app credentials not configured. Ask an admin to run catalog-setup on the API container.",
@@ -748,6 +753,11 @@ async def verify_discogs(
         ) from None
 
     if not consumer_key or not consumer_secret:
+        logger.error(
+            "❌ Discogs app credentials not configured — run catalog-setup",
+            alert="discogs_app_credentials_not_configured",
+            user_id=current_user.get("sub"),
+        )
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Discogs app credentials not configured",
