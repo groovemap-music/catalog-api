@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented here by Commitizen.
 
+## v0.17.1 (2026-12-07)
+
+### Release notes
+
+This is a runtime dependency update and nothing else: `anthropic` moves from 2.12.0 to 2.14.0, `httpx` from 0.28.1 to 0.29.0, and `pyotp` from 2.12.1 to 2.12.2. The service code, its configuration and its API are unchanged.
+
+This release publishes a `linux/amd64` and `linux/arm64` image index for each release image, and the release workflow attests that index. Operators should pin the index digest, not a per-platform digest, when deploying.
+
 ## v0.17.0 (2026-12-01)
 
 ### Release notes
