@@ -175,14 +175,23 @@ Go to <https://www.discogs.com/settings/developers> and create a new application
 The `catalog-setup` CLI is included in the API container:
 
 ```bash
-# Set credentials
-docker exec <api-container> catalog-setup \
-  --consumer-key YOUR_CONSUMER_KEY \
-  --consumer-secret YOUR_CONSUMER_SECRET
+# Set credentials: prompts for the consumer key and secret without echoing them
+docker exec -it <api-container> catalog-setup --set
 
 # Verify (values are masked)
 docker exec <api-container> catalog-setup --show
 ```
+
+For non-interactive use, `--set` reads `DISCOGS_CONSUMER_KEY` and `DISCOGS_CONSUMER_SECRET`
+from the container environment, or `DISCOGS_CONSUMER_KEY_FILE` and
+`DISCOGS_CONSUMER_SECRET_FILE` (the usual `_FILE` secret-mount convention), and prompts only
+for values that are not set. Surrounding whitespace is stripped, and an empty value is
+rejected without writing anything.
+
+The values are deliberately not accepted as command-line arguments: arguments are readable by
+any process through `/proc/*/cmdline` and are saved in shell history (including your local
+history when you run `ssh host 'docker exec ...'`). The former `--consumer-key` and
+`--consumer-secret` options are refused with an error, and nothing is written.
 
 The CLI upserts the values into the `app_config` table using the container's existing database connection environment variables, encrypting them first when `ENCRYPTION_MASTER_KEY` is set. No service restart is required.
 
