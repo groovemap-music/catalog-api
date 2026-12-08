@@ -1,5 +1,6 @@
 """Tests for the catalog-setup CLI tool (api/setup.py)."""
 
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -270,27 +271,6 @@ class TestMain:
             main()
         assert exc_info.value.code != 0
 
-    def test_consumer_key_without_secret_exits_with_error(self) -> None:
-        from api.setup import main
-
-        with pytest.raises(SystemExit) as exc_info, patch("sys.argv", ["catalog-setup", "--consumer-key", "mykey"]):
-            main()
-        assert exc_info.value.code != 0
-
-    def test_consumer_secret_without_key_exits_with_error(self) -> None:
-        from api.setup import main
-
-        with pytest.raises(SystemExit) as exc_info, patch("sys.argv", ["catalog-setup", "--consumer-secret", "mysecret"]):
-            main()
-        assert exc_info.value.code != 0
-
-    def test_show_and_key_together_exits_with_error(self) -> None:
-        from api.setup import main
-
-        with pytest.raises(SystemExit) as exc_info, patch("sys.argv", ["catalog-setup", "--show", "--consumer-key", "k"]):
-            main()
-        assert exc_info.value.code != 0
-
     def test_show_calls_show_config(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from api.setup import main
 
@@ -307,21 +287,257 @@ class TestMain:
 
         mock_show.assert_called_once()
 
-    def test_set_credentials_calls_set_config(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_show_and_set_together_exits_with_error(self) -> None:
         from api.setup import main
 
-        monkeypatch.setenv("POSTGRES_HOST", "db")
-        monkeypatch.setenv("POSTGRES_USERNAME", "u")
-        monkeypatch.setenv("POSTGRES_PASSWORD", "p")
-        monkeypatch.setenv("POSTGRES_DATABASE", "d")
+        with pytest.raises(SystemExit) as exc_info, patch("sys.argv", ["catalog-setup", "--show", "--set"]):
+            main()
+        assert exc_info.value.code != 0
+
+
+_DB_ENV = {"POSTGRES_HOST": "db", "POSTGRES_USERNAME": "u", "POSTGRES_PASSWORD": "p", "POSTGRES_DATABASE": "d"}
+
+
+@pytest.fixture
+def db_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Provide DB connection env vars and clear any Discogs credential env vars."""
+    for name, value in _DB_ENV.items():
+        monkeypatch.setenv(name, value)
+    for name in ("DISCOGS_CONSUMER_KEY", "DISCOGS_CONSUMER_SECRET"):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(f"{name}_FILE", raising=False)
+
+
+@pytest.mark.usefixtures("db_env")
+class TestSetMode:
+    """Tests for `catalog-setup --set` credential resolution and the argument policy."""
+
+    def test_prompts_hidden_for_both_values(self) -> None:
+        from api.setup import main
 
         with (
-            patch("sys.argv", ["catalog-setup", "--consumer-key", "mykey", "--consumer-secret", "mysecret"]),
+            patch("sys.argv", ["catalog-setup", "--set"]),
+            patch("api.setup.getpass.getpass", side_effect=["  mykey \n", "\tmysecret  "]) as mock_getpass,
             patch("api.setup.set_config") as mock_set,
         ):
             main()
 
+        assert mock_getpass.call_count == 2
+        assert "key" in mock_getpass.call_args_list[0][0][0]
+        assert "secret" in mock_getpass.call_args_list[1][0][0]
         mock_set.assert_called_once()
         _, call_key, call_secret = mock_set.call_args[0]
         assert call_key == "mykey"
         assert call_secret == "mysecret"
+
+    def test_reads_values_from_env_without_prompting(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from api.setup import main
+
+        monkeypatch.setenv("DISCOGS_CONSUMER_KEY", "envkey")
+        monkeypatch.setenv("DISCOGS_CONSUMER_SECRET", "envsecret")
+
+        with (
+            patch("sys.argv", ["catalog-setup", "--set"]),
+            patch("api.setup.getpass.getpass") as mock_getpass,
+            patch("api.setup.set_config") as mock_set,
+        ):
+            main()
+
+        mock_getpass.assert_not_called()
+        _, call_key, call_secret = mock_set.call_args[0]
+        assert (call_key, call_secret) == ("envkey", "envsecret")
+
+    def test_reads_values_from_file_env(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        from api.setup import main
+
+        key_file = tmp_path / "key"
+        secret_file = tmp_path / "secret"
+        key_file.write_text("filekey\n")
+        secret_file.write_text("filesecret\n")
+        monkeypatch.setenv("DISCOGS_CONSUMER_KEY_FILE", str(key_file))
+        monkeypatch.setenv("DISCOGS_CONSUMER_SECRET_FILE", str(secret_file))
+
+        with (
+            patch("sys.argv", ["catalog-setup", "--set"]),
+            patch("api.setup.getpass.getpass") as mock_getpass,
+            patch("api.setup.set_config") as mock_set,
+        ):
+            main()
+
+        mock_getpass.assert_not_called()
+        _, call_key, call_secret = mock_set.call_args[0]
+        assert (call_key, call_secret) == ("filekey", "filesecret")
+
+    def test_prompts_only_for_unset_value(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from api.setup import main
+
+        monkeypatch.setenv("DISCOGS_CONSUMER_KEY", "envkey")
+
+        with (
+            patch("sys.argv", ["catalog-setup", "--set"]),
+            patch("api.setup.getpass.getpass", return_value="typedsecret") as mock_getpass,
+            patch("api.setup.set_config") as mock_set,
+        ):
+            main()
+
+        mock_getpass.assert_called_once()
+        _, call_key, call_secret = mock_set.call_args[0]
+        assert (call_key, call_secret) == ("envkey", "typedsecret")
+
+    @pytest.mark.parametrize("answers", [["", "mysecret"], ["mykey", "   "], ["\t\n", "mysecret"]])
+    def test_empty_prompt_input_rejected_and_nothing_written(self, answers: list[str], capsys: pytest.CaptureFixture[str]) -> None:
+        from api.setup import main
+
+        with (
+            patch("sys.argv", ["catalog-setup", "--set"]),
+            patch("api.setup.getpass.getpass", side_effect=answers),
+            patch("api.setup.set_config") as mock_set,
+            patch("psycopg.connect") as mock_connect,
+            pytest.raises(SystemExit) as exc_info,
+        ):
+            main()
+
+        assert exc_info.value.code == 1
+        mock_set.assert_not_called()
+        mock_connect.assert_not_called()
+        err = capsys.readouterr().err
+        assert "empty" in err
+        assert "Nothing was written" in err
+
+    def test_empty_env_value_rejected(self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+        from api.setup import main
+
+        monkeypatch.setenv("DISCOGS_CONSUMER_KEY", "  ")
+
+        with (
+            patch("sys.argv", ["catalog-setup", "--set"]),
+            patch("api.setup.getpass.getpass") as mock_getpass,
+            patch("api.setup.set_config") as mock_set,
+            pytest.raises(SystemExit) as exc_info,
+        ):
+            main()
+
+        assert exc_info.value.code == 1
+        mock_getpass.assert_not_called()
+        mock_set.assert_not_called()
+        assert "DISCOGS_CONSUMER_KEY is empty" in capsys.readouterr().err
+
+    def test_unreadable_secret_file_rejected(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        from api.setup import main
+
+        monkeypatch.setenv("DISCOGS_CONSUMER_SECRET_FILE", f"{tmp_path}/missing")
+
+        with (
+            patch("sys.argv", ["catalog-setup", "--set"]),
+            patch("api.setup.getpass.getpass", return_value="mykey"),
+            patch("api.setup.set_config") as mock_set,
+            pytest.raises(SystemExit) as exc_info,
+        ):
+            main()
+
+        assert exc_info.value.code == 1
+        mock_set.assert_not_called()
+
+    def test_no_tty_input_rejected(self, capsys: pytest.CaptureFixture[str]) -> None:
+        from api.setup import main
+
+        with (
+            patch("sys.argv", ["catalog-setup", "--set"]),
+            patch("api.setup.getpass.getpass", side_effect=EOFError),
+            patch("api.setup.set_config") as mock_set,
+            pytest.raises(SystemExit) as exc_info,
+        ):
+            main()
+
+        assert exc_info.value.code == 1
+        mock_set.assert_not_called()
+        assert "-it" in capsys.readouterr().err
+
+    def test_set_writes_through_set_config_without_echoing(self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+        from api.setup import main
+
+        monkeypatch.delenv("ENCRYPTION_MASTER_KEY", raising=False)
+        mock_cur = MagicMock()
+        mock_cur.__enter__ = MagicMock(return_value=mock_cur)
+        mock_cur.__exit__ = MagicMock(return_value=False)
+        mock_conn = MagicMock()
+        mock_conn.__enter__ = MagicMock(return_value=mock_conn)
+        mock_conn.__exit__ = MagicMock(return_value=False)
+        mock_conn.cursor = MagicMock(return_value=mock_cur)
+
+        with (
+            patch("sys.argv", ["catalog-setup", "--set"]),
+            patch("api.setup.getpass.getpass", side_effect=["mykey12345", "mysecret678"]),
+            patch("psycopg.connect", return_value=mock_conn),
+        ):
+            main()
+
+        calls = mock_cur.execute.call_args_list
+        assert calls[0][0][1] == ("discogs_consumer_key", "mykey12345")
+        assert calls[1][0][1] == ("discogs_consumer_secret", "mysecret678")
+        captured = capsys.readouterr()
+        for secret in ("mykey12345", "mysecret678"):
+            assert secret not in captured.out
+            assert secret not in captured.err
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["--consumer-key", "leakedkey", "--consumer-secret", "leakedsecret"],
+            ["--consumer-key=leakedkey"],
+            ["--consumer-secret", "leakedsecret"],
+            ["--set", "--consumer-secret", "leakedsecret"],
+            ["--show", "--consumer-key", "leakedkey"],
+            ["--consumer=leakedkey"],
+            ["--consumer-k", "leakedkey"],
+            ["--set", "--", "--consumer-secret=leakedsecret"],
+        ],
+    )
+    def test_secret_arguments_refused_without_echo(self, argv: list[str], capsys: pytest.CaptureFixture[str]) -> None:
+        from api.setup import main
+
+        with (
+            patch("sys.argv", ["catalog-setup", *argv]),
+            patch("api.setup.getpass.getpass") as mock_getpass,
+            patch("api.setup.set_config") as mock_set,
+            patch("api.setup.show_config") as mock_show,
+            pytest.raises(SystemExit) as exc_info,
+        ):
+            main()
+
+        assert exc_info.value.code == 2
+        mock_getpass.assert_not_called()
+        mock_set.assert_not_called()
+        mock_show.assert_not_called()
+        captured = capsys.readouterr()
+        assert "no longer accepted" in captured.err
+        for leaked in ("leakedkey", "leakedsecret"):
+            assert leaked not in captured.out
+            assert leaked not in captured.err
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["--set", "leakedvalue"],
+            ["--set=leakedvalue"],
+            ["--se=leakedvalue"],
+            ["--secret=leakedvalue"],
+            ["--show", "--set", "leakedvalue"],
+        ],
+    )
+    def test_unknown_arguments_refused_without_echo(self, argv: list[str], capsys: pytest.CaptureFixture[str]) -> None:
+        from api.setup import main
+
+        with (
+            patch("sys.argv", ["catalog-setup", *argv]),
+            patch("api.setup.set_config") as mock_set,
+            pytest.raises(SystemExit) as exc_info,
+        ):
+            main()
+
+        assert exc_info.value.code == 2
+        mock_set.assert_not_called()
+        captured = capsys.readouterr()
+        assert "values not shown" in captured.err
+        assert "leakedvalue" not in captured.out
+        assert "leakedvalue" not in captured.err
