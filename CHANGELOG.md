@@ -2,6 +2,20 @@
 
 All notable changes to this project will be documented here by Commitizen.
 
+## v0.18.0 (2026-12-08)
+
+### BREAKING CHANGE
+
+- --consumer-key/--consumer-secret are no longer accepted;
+use `docker exec -it <api> catalog-setup --set`. The deployment repo's
+docs/configuration.md catalog-setup example needs updating once this
+ships in a pinned image.
+
+### Fix
+
+- **setup**: read Discogs credentials from env/_FILE or hidden prompts
+- **oauth**: log why Discogs authorize and verify return 503 when credentials are missing
+
 ## v0.17.1 (2026-12-07)
 
 ### Release notes
