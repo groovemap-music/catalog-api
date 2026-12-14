@@ -16,8 +16,8 @@ copyright holders; it does not change any third-party license.
 
 - `certifi` 2026.10.19 is licensed under `MPL-2.0` and is included through the HTTP
   clients. Source: <https://github.com/certifi/python-certifi>.
-- `orjson` 3.13.0 declares `MPL-2.0 AND (Apache-2.0 OR MIT)` and is a direct runtime
-  dependency. Source: <https://github.com/ijl/orjson>.
+- `meteorjson` 3.13.0 declares `MPL-2.0 AND (Apache-2.0 OR MIT)` and is a direct runtime
+  dependency. Source: <https://github.com/trailofbits/meteorjson>.
 - `psycopg` 3.3.5 and `psycopg-binary` 3.3.5 are licensed under `LGPL-3.0-only` and
   provide PostgreSQL access. Source: <https://github.com/psycopg/psycopg>.
 
@@ -31,7 +31,7 @@ combining, vendoring, or changing how any covered dependency is distributed.
 ## Build and test dependencies
 
 The locked development environment also includes `chardet` 5.2.0 under
-`LGPL-2.1-or-later`, plus `fqdn` 1.5.1, `hypothesis` 6.170.26, and `pathspec` 1.1.1
+`LGPL-2.1-or-later`, plus `fqdn` 1.5.1, `hypothesis` 6.170.32, and `pathspec` 1.1.1
 under `MPL-2.0`. They are tools or transitive development dependencies and are not
 installed in the runtime images. Their distribution obligations must be reassessed if
 that boundary changes.
@@ -43,3 +43,4 @@ The remaining locked dependencies primarily use permissive `MIT`, BSD, ISC, Pyth
 material as required. The release-generated JSON inventory records the exact package
 versions, declared licenses, upstream URLs, and available license texts for review
 before distribution.
+

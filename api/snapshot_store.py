@@ -5,7 +5,7 @@ import secrets
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-import orjson
+import meteorjson as orjson
 import valkey.asyncio as aiovalkey
 
 from api.valkey_keys import valkey_key
