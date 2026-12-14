@@ -44,4 +44,3 @@ material as required. The release-generated JSON inventory records the exact pac
 versions, declared licenses, upstream URLs, and available license texts for review
 before distribution.
 
-The `meteorjson-orjson` 0.1.0 compatibility package declares `MPL-2.0` and redirects legacy `orjson` imports in the contract-pinned runtime to the patched codec. Source and license: <https://github.com/trailofbits/meteorjson>. The vulnerable upstream distribution is excluded from the lock and installation. Trail of Bits maintains this compatibility bridge through May 31, 2027.
