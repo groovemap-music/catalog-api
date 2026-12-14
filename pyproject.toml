@@ -34,7 +34,7 @@ dependencies = [
     "groovemap-runtime[neo4j,otel,otel-http,postgres,rabbitmq]==0.1.0",
     "httpx>=0.28.1",
     "neo4j-rust-ext>=6.3.0.0",
-    "orjson>=3.12.0",
+    "meteorjson[orjson]>=3.13.0,<4",
     "psycopg[binary]>=3.3.5",
     "pydantic>=2.13.5",
     "pyotp>=2.10.0",
@@ -87,6 +87,11 @@ packages = ["api"]
 
 [tool.uv]
 exclude-newer = "7 days"
+# Security bridge for contract-pinned runtimes that still import orjson.
+# The maintained codec keeps its API; never install the vulnerable upstream wheel.
+exclude-dependencies = ["orjson"]
+# Admit only the vetted security-fix release; retain the default cooldown otherwise.
+exclude-newer-package = { meteorjson = "2026-12-10T00:00:00Z", meteorjson-orjson = "2026-12-10T00:00:00Z" }
 # The schema dev dependency retains an older direct runtime URL. Resolve every
 # runtime edge to the independently reviewed Valkey helper commit, not two sources.
 override-dependencies = [
