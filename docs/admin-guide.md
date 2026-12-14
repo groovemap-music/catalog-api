@@ -48,6 +48,14 @@ All administrative endpoints except login require an administrator bearer token.
 | `GET` | `/api/admin/users/sync-activity` | Recent user synchronization activity |
 | `GET` | `/api/admin/storage` | Catalog storage summaries |
 
+An administrator with TOTP 2FA enabled (set up through `/api/auth/2fa/setup` and
+`/api/auth/2fa/confirm`) must send the current six-digit code as `totp_code` in the login body
+alongside `email` and `password`. Without it, login answers `401` with
+`{"detail": "Two-factor code required", "requires_2fa": true}` and issues no token. A wrong code
+answers `401` and counts toward the same lockout as `/api/auth/2fa/verify`: five failures on
+either route lock the account's 2FA for 15 minutes (`429`), and a successful 2FA login on either
+route clears the counter.
+
 Authentication failures do not log email addresses or secrets. Administrative mutations append
 an audit entry with the actor, action, target, and non-secret details.
 

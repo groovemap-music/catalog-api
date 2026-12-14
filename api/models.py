@@ -371,6 +371,9 @@ class EnhancedRecommendationsResponse(BaseModel):
 class AdminLoginRequest(BaseModel):
     email: str
     password: str
+    # Required when the admin has TOTP 2FA enabled: without it the login is refused
+    # with 401 and ``requires_2fa: true``, and no admin token is issued.
+    totp_code: str | None = Field(default=None, min_length=6, max_length=6, pattern=r"^\d{6}$")
 
     @field_validator("email")
     @classmethod
