@@ -9,12 +9,13 @@ import hmac
 import json
 import secrets
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID, uuid4
 
 import httpx
+import pyotp
 import pytest
 from aio_pika.exceptions import AMQPChannelError, ChannelNotFoundEntity
 
@@ -22,7 +23,7 @@ from aio_pika.exceptions import AMQPChannelError, ChannelNotFoundEntity
 if TYPE_CHECKING:
     from fastapi.testclient import TestClient
 
-from api.auth import _hash_password
+from api.auth import _hash_password, encrypt_totp_secret, get_totp_encryption_key
 from api.queries.media_coverage_queries import DEFAULT_LIMIT, MAX_LIMIT
 
 
@@ -162,6 +163,130 @@ class TestAdminLogin:
         for entry in success_events:
             assert entry.get("user_id") == TEST_ADMIN_ID
             assert TEST_ADMIN_EMAIL not in str(entry.values())
+
+
+_TEST_MASTER_KEY = base64.urlsafe_b64encode(b"test-master-key-padded-to-32!!").decode("ascii")
+
+
+def _make_totp_admin() -> tuple[str, dict[str, Any], dict[str, Any]]:
+    """An admin with TOTP 2FA enabled: (plaintext secret, users row, TOTP lockout row)."""
+    totp_key = get_totp_encryption_key(_TEST_MASTER_KEY)
+    assert totp_key is not None
+    secret = pyotp.random_base32()
+    admin_row = {**_make_admin_row(), "totp_enabled": True}
+    totp_row = {"totp_secret": encrypt_totp_secret(secret, totp_key), "totp_failed_attempts": 0, "totp_locked_until": None}
+    return secret, admin_row, totp_row
+
+
+class TestAdminLoginTwoFactor:
+    """POST /api/admin/auth/login must not mint an admin token on the password alone when TOTP is on."""
+
+    @pytest.fixture(autouse=True)
+    def _encryption_configured(self, test_client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: ARG002
+        import api.routers.admin as admin_router
+
+        monkeypatch.setattr(admin_router, "_config", replace(admin_router._config, encryption_master_key=_TEST_MASTER_KEY))
+
+    @staticmethod
+    def _executed_sql(mock_cur: AsyncMock) -> str:
+        return " ".join(str(call.args[0]) for call in mock_cur.execute.call_args_list)
+
+    @patch("api.routers.admin.record_audit_entry", new_callable=AsyncMock)
+    def test_password_alone_is_refused_without_a_token(self, mock_audit: AsyncMock, test_client: TestClient, mock_cur: AsyncMock) -> None:
+        _secret, admin_row, _totp_row = _make_totp_admin()
+        mock_cur.fetchone = AsyncMock(return_value=admin_row)
+
+        resp = test_client.post("/api/admin/auth/login", json={"email": TEST_ADMIN_EMAIL, "password": "adminpassword123"})
+
+        assert resp.status_code == 401
+        data = resp.json()
+        assert data["requires_2fa"] is True
+        assert "access_token" not in data
+        assert mock_audit.await_args.kwargs["details"] == {"success": False, "reason": "totp_required"}
+
+    @patch("api.routers.admin.record_audit_entry", new_callable=AsyncMock)
+    def test_password_and_valid_code_returns_a_token_and_clears_failures(
+        self, mock_audit: AsyncMock, test_client: TestClient, mock_cur: AsyncMock, mock_conn: MagicMock
+    ) -> None:
+        secret, admin_row, totp_row = _make_totp_admin()
+        totp_row["totp_failed_attempts"] = 3
+        mock_cur.fetchone = AsyncMock(side_effect=[admin_row, totp_row])
+
+        resp = test_client.post(
+            "/api/admin/auth/login",
+            json={"email": TEST_ADMIN_EMAIL, "password": "adminpassword123", "totp_code": pyotp.TOTP(secret).now()},
+        )
+
+        assert resp.status_code == 200
+        assert resp.json()["access_token"]
+        executed = self._executed_sql(mock_cur)
+        # The code was checked under the shared row lock, then the counter reset.
+        assert "totp_enabled" in executed
+        assert "FOR UPDATE" in executed
+        mock_conn.set_autocommit.assert_any_call(False)
+        assert "totp_failed_attempts = 0" in executed
+        assert mock_audit.await_args.kwargs["details"] == {"success": True}
+
+    @patch("api.routers.admin.record_audit_entry", new_callable=AsyncMock)
+    def test_wrong_code_is_refused_and_counts_toward_the_lockout(self, mock_audit: AsyncMock, test_client: TestClient, mock_cur: AsyncMock) -> None:
+        _secret, admin_row, totp_row = _make_totp_admin()
+        mock_cur.fetchone = AsyncMock(side_effect=[admin_row, totp_row, {"totp_failed_attempts": 1}])
+
+        resp = test_client.post(
+            "/api/admin/auth/login",
+            json={"email": TEST_ADMIN_EMAIL, "password": "adminpassword123", "totp_code": "000000"},
+        )
+
+        assert resp.status_code == 401
+        assert "access_token" not in resp.json()
+        executed = self._executed_sql(mock_cur)
+        assert "COALESCE(totp_failed_attempts, 0) + 1" in executed
+        assert "totp_failed_attempts = 0" not in executed
+        assert mock_audit.await_args.kwargs["details"] == {"success": False, "reason": "totp_invalid"}
+
+    @patch("api.routers.admin.record_audit_entry", new_callable=AsyncMock)
+    def test_locked_account_is_refused_even_with_a_valid_code(self, mock_audit: AsyncMock, test_client: TestClient, mock_cur: AsyncMock) -> None:
+        secret, admin_row, totp_row = _make_totp_admin()
+        totp_row["totp_failed_attempts"] = 5
+        totp_row["totp_locked_until"] = datetime.now(UTC) + timedelta(minutes=10)
+        mock_cur.fetchone = AsyncMock(side_effect=[admin_row, totp_row])
+
+        resp = test_client.post(
+            "/api/admin/auth/login",
+            json={"email": TEST_ADMIN_EMAIL, "password": "adminpassword123", "totp_code": pyotp.TOTP(secret).now()},
+        )
+
+        assert resp.status_code == 429
+        assert "access_token" not in resp.json()
+        assert mock_audit.await_args.kwargs["details"] == {"success": False, "reason": "totp_locked"}
+
+    def test_wrong_password_is_refused_before_the_code_is_tried(self, test_client: TestClient, mock_cur: AsyncMock) -> None:
+        secret, admin_row, totp_row = _make_totp_admin()
+        mock_cur.fetchone = AsyncMock(side_effect=[admin_row, totp_row])
+
+        resp = test_client.post(
+            "/api/admin/auth/login",
+            json={"email": TEST_ADMIN_EMAIL, "password": "wrongpassword", "totp_code": pyotp.TOTP(secret).now()},
+        )
+
+        assert resp.status_code == 401
+        assert "FOR UPDATE" not in self._executed_sql(mock_cur)
+
+    def test_admin_without_totp_needs_no_code(self, test_client: TestClient, mock_cur: AsyncMock) -> None:
+        mock_cur.fetchone = AsyncMock(return_value={**_make_admin_row(), "totp_enabled": False})
+
+        resp = test_client.post("/api/admin/auth/login", json={"email": TEST_ADMIN_EMAIL, "password": "adminpassword123"})
+
+        assert resp.status_code == 200
+        assert resp.json()["access_token"]
+
+    def test_malformed_code_is_rejected(self, test_client: TestClient) -> None:
+        resp = test_client.post(
+            "/api/admin/auth/login",
+            json={"email": TEST_ADMIN_EMAIL, "password": "adminpassword123", "totp_code": "12ab"},
+        )
+
+        assert resp.status_code == 422
 
 
 class TestAdminLogout:
