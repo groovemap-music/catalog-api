@@ -46,6 +46,7 @@ import api.dependencies as _dependencies
 import api.explore_discovery as _explore_discovery
 import api.genre_tree_store as _genre_tree_store
 import api.identity as _identity
+import api.log_serializer as _log_serializer
 import api.routers.activity as _activity_router
 import api.routers.admin as _admin_router
 import api.routers.app_tokens as _app_tokens_router
@@ -941,6 +942,7 @@ def configure_telemetry() -> None:
 
 def main() -> None:  # pragma: no cover
     """Entry point for the API service."""
+    _log_serializer.install()
     setup_logging("api", log_file=Path("/logs/api.log"))
     configure_telemetry()
     print(STARTUP_BANNER)
