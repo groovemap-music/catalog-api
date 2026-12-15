@@ -84,7 +84,7 @@ class TestNLQQuery:
 
         assert response.status_code == 400
 
-    def test_query_returns_200_with_result(self, test_client: TestClient) -> None:
+    def test_query_returns_200_with_result(self, test_client: TestClient, auth_headers: dict[str, str]) -> None:
         """POST with valid query returns 200 with expected response shape."""
         original_config = nlq_router._nlq_config
         original_engine = nlq_router._engine
@@ -99,7 +99,7 @@ class TestNLQQuery:
             mock_engine.run = AsyncMock(return_value=mock_result)
             nlq_router._engine = mock_engine
 
-            response = test_client.post("/api/nlq/query", json={"query": "who is Radiohead?"})
+            response = test_client.post("/api/nlq/query", json={"query": "who is Radiohead?"}, headers=auth_headers)
         finally:
             nlq_router._nlq_config = original_config
             nlq_router._engine = original_engine
@@ -144,8 +144,8 @@ class TestNLQQuery:
         assert data["cached"] is True
         assert data["summary"] == "Cached answer about Radiohead."
 
-    def test_query_writes_to_cache_for_public_query(self, test_client: TestClient) -> None:
-        """Public (unauthenticated) queries should be written to Valkey cache."""
+    def test_query_writes_to_cache_for_public_query(self, test_client: TestClient, auth_headers: dict[str, str]) -> None:
+        """A signed-in answer built from public data only is written to the public cache, for anonymous callers to read."""
         original_config = nlq_router._nlq_config
         original_engine = nlq_router._engine
         original_valkey = nlq_router._valkey
@@ -165,7 +165,7 @@ class TestNLQQuery:
             mock_valkey.setex = AsyncMock()
             nlq_router._valkey = mock_valkey
 
-            response = test_client.post("/api/nlq/query", json={"query": "who is Radiohead?"})
+            response = test_client.post("/api/nlq/query", json={"query": "who is Radiohead?"}, headers=auth_headers)
         finally:
             nlq_router._nlq_config = original_config
             nlq_router._engine = original_engine
@@ -188,7 +188,7 @@ class TestNLQQuery:
         # Same context must be stable/idempotent.
         assert nlq_router._cache_key("who are their collaborators?", {"entity_id": "Radiohead", "entity_type": "artist"}) == artist_a
 
-    def test_query_passes_entity_context_to_engine(self, test_client: TestClient) -> None:
+    def test_query_passes_entity_context_to_engine(self, test_client: TestClient, auth_headers: dict[str, str]) -> None:
         """The router must forward current_entity_id/current_entity_type from the
         request body's context into NLQContext so the engine can resolve
         deictic references."""
@@ -206,6 +206,7 @@ class TestNLQQuery:
             response = test_client.post(
                 "/api/nlq/query",
                 json={"query": "who are this artist's collaborators?", "context": {"entity_id": "Radiohead", "entity_type": "artist"}},
+                headers=auth_headers,
             )
         finally:
             nlq_router._nlq_config = original_config
@@ -267,7 +268,7 @@ class TestNLQQuery:
 class TestNLQSSE:
     """SSE streaming path tests."""
 
-    def test_sse_stream_returns_event_source(self, test_client: TestClient) -> None:
+    def test_sse_stream_returns_event_source(self, test_client: TestClient, auth_headers: dict[str, str]) -> None:
         """When Accept: text/event-stream, response should be SSE with status and result events."""
         original_config = nlq_router._nlq_config
         original_engine = nlq_router._engine
@@ -295,7 +296,7 @@ class TestNLQSSE:
             response = test_client.post(
                 "/api/nlq/query",
                 json={"query": "who is Radiohead?"},
-                headers={"Accept": "text/event-stream"},
+                headers={"Accept": "text/event-stream", **auth_headers},
             )
         finally:
             nlq_router._nlq_config = original_config
@@ -307,7 +308,7 @@ class TestNLQSSE:
         body = response.text
         assert "event: status" in body or "event: result" in body
 
-    def test_sse_stream_with_context(self, test_client: TestClient) -> None:
+    def test_sse_stream_with_context(self, test_client: TestClient, auth_headers: dict[str, str]) -> None:
         """SSE streaming with context should pass entity info through."""
         original_config = nlq_router._nlq_config
         original_engine = nlq_router._engine
@@ -324,7 +325,7 @@ class TestNLQSSE:
             response = test_client.post(
                 "/api/nlq/query",
                 json={"query": "tell me more", "context": {"entity_id": "a1", "entity_type": "artist"}},
-                headers={"Accept": "text/event-stream"},
+                headers={"Accept": "text/event-stream", **auth_headers},
             )
         finally:
             nlq_router._nlq_config = original_config
@@ -379,7 +380,7 @@ class TestNLQSSE:
 class TestSSEStreamErrorHandling:
     """Test SSE streaming error handling."""
 
-    def test_sse_stream_engine_exception_emits_error_event(self, test_client: TestClient) -> None:
+    def test_sse_stream_engine_exception_emits_error_event(self, test_client: TestClient, auth_headers: dict[str, str]) -> None:
         """When the NLQ engine raises an exception, an error SSE event should be emitted."""
         original_config = nlq_router._nlq_config
         original_engine = nlq_router._engine
@@ -395,7 +396,7 @@ class TestSSEStreamErrorHandling:
             response = test_client.post(
                 "/api/nlq/query",
                 json={"query": "test query"},
-                headers={"Accept": "text/event-stream"},
+                headers={"Accept": "text/event-stream", **auth_headers},
             )
         finally:
             nlq_router._nlq_config = original_config
@@ -412,7 +413,7 @@ class TestExtractUserIdEdgeCases:
     """Test _extract_user_id edge cases."""
 
     def test_extract_user_id_no_auth_header(self, test_client: TestClient) -> None:
-        """No auth header means user_id is None — verified via no caching skip."""
+        """No auth header means user_id is None: an uncached query is refused before it reaches the model."""
         original_config = nlq_router._nlq_config
         original_engine = nlq_router._engine
         original_valkey = nlq_router._valkey
@@ -433,12 +434,14 @@ class TestExtractUserIdEdgeCases:
             nlq_router._engine = original_engine
             nlq_router._valkey = original_valkey
 
-        assert response.status_code == 200
-        # Public query (no auth) should write to cache
-        mock_valkey.setex.assert_called_once()
+        assert response.status_code == 401
+        assert response.headers["WWW-Authenticate"] == "Bearer"
+        assert response.json() == {"error": "Log in to ask a new question"}
+        mock_engine.run.assert_not_called()
+        mock_valkey.setex.assert_not_called()
 
     def test_extract_user_id_invalid_token(self, test_client: TestClient) -> None:
-        """Invalid Bearer token should result in user_id=None (treated as public)."""
+        """Invalid Bearer token should result in user_id=None: anonymous, so an uncached query is refused."""
         original_config = nlq_router._nlq_config
         original_engine = nlq_router._engine
         original_valkey = nlq_router._valkey
@@ -463,12 +466,12 @@ class TestExtractUserIdEdgeCases:
             nlq_router._engine = original_engine
             nlq_router._valkey = original_valkey
 
-        assert response.status_code == 200
-        # Invalid token => user_id=None => treated as public => cache write
-        mock_valkey.setex.assert_called_once()
+        assert response.status_code == 401
+        mock_engine.run.assert_not_called()
+        mock_valkey.setex.assert_not_called()
 
     def test_cache_read_failure_gracefully_continues(self, test_client: TestClient) -> None:
-        """If Valkey cache read throws, the query should still proceed."""
+        """If the Valkey cache read throws, an anonymous query is treated as a miss: refused, not a 500."""
         original_config = nlq_router._nlq_config
         original_engine = nlq_router._engine
         original_valkey = nlq_router._valkey
@@ -489,10 +492,10 @@ class TestExtractUserIdEdgeCases:
             nlq_router._engine = original_engine
             nlq_router._valkey = original_valkey
 
-        assert response.status_code == 200
-        assert response.json()["summary"] == "Fallback."
+        assert response.status_code == 401
+        mock_engine.run.assert_not_called()
 
-    def test_cache_write_failure_gracefully_continues(self, test_client: TestClient) -> None:
+    def test_cache_write_failure_gracefully_continues(self, test_client: TestClient, auth_headers: dict[str, str]) -> None:
         """If Valkey cache write throws, the response should still be returned."""
         original_config = nlq_router._nlq_config
         original_engine = nlq_router._engine
@@ -508,7 +511,7 @@ class TestExtractUserIdEdgeCases:
             mock_valkey.setex = AsyncMock(side_effect=RuntimeError("Valkey down"))
             nlq_router._valkey = mock_valkey
 
-            response = test_client.post("/api/nlq/query", json={"query": "test"})
+            response = test_client.post("/api/nlq/query", json={"query": "test"}, headers=auth_headers)
         finally:
             nlq_router._nlq_config = original_config
             nlq_router._engine = original_engine
@@ -519,7 +522,7 @@ class TestExtractUserIdEdgeCases:
 
 
 def test_query_with_admin_token_treated_as_unauthenticated(test_client: TestClient) -> None:
-    """Admin tokens should be treated as unauthenticated for NLQ."""
+    """Admin tokens should be treated as unauthenticated for NLQ, so they cannot run an uncached query."""
     import base64
     import hashlib
     import hmac
@@ -557,10 +560,9 @@ def test_query_with_admin_token_treated_as_unauthenticated(test_client: TestClie
         nlq_router._nlq_config = original_config
         nlq_router._engine = original_engine
 
-    assert response.status_code == 200
-    # Verify engine was called with user_id=None (admin token treated as unauthenticated)
-    call_kwargs = mock_engine.run.call_args
-    assert call_kwargs.kwargs.get("context") is not None or call_kwargs.args[1] is not None
+    # An admin token resolves to no user, so the query is refused before it reaches the model
+    assert response.status_code == 401
+    mock_engine.run.assert_not_called()
 
 
 def test_query_returns_none_user_when_config_is_none(test_client: TestClient) -> None:
@@ -590,4 +592,5 @@ def test_query_returns_none_user_when_config_is_none(test_client: TestClient) ->
         nlq_router._engine = original_engine
         api_module._config = original_api_config
 
-    assert response.status_code == 200
+    assert response.status_code == 401
+    mock_engine.run.assert_not_called()

@@ -10,21 +10,26 @@ from typing import Any
 import structlog
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
+from limits import parse as parse_rate_limit
 from pydantic import BaseModel
 from sse_starlette.sse import EventSourceResponse
 
 from api.dependencies import validate_token
-from api.limiter import limiter
+from api.limiter import caller_key_func, limiter
+from api.nlq.budget import DailyQueryBudget
 from api.nlq.config import NLQConfig
-from api.nlq.engine import NLQContext, NLQEngine
+from api.nlq.engine import NLQContext, NLQEngine, NLQResult
 from api.nlq.suggestions import build_suggestions
+from api.nlq.tools import get_authenticated_tool_schemas
 from api.telemetry import (
     CACHE_NLQ_QUERY,
     CACHE_NLQ_SUGGESTIONS,
     NLQ_CACHED,
     NLQ_ERROR,
     NLQ_INVALID,
+    NLQ_OVER_BUDGET,
     NLQ_SUCCESS,
+    NLQ_UNAUTHENTICATED,
     NLQ_UNAVAILABLE,
     SPAN_NLQ,
     api_span,
@@ -39,19 +44,33 @@ logger = structlog.get_logger(__name__)
 
 router = APIRouter()
 _SUGGESTIONS_CACHE_TTL = 300  # 5 minutes
+_DEFAULT_RATE_LIMIT = NLQConfig.rate_limit
 _nlq_config: NLQConfig = NLQConfig()
 _engine: NLQEngine | None = None
 _valkey: Any = None
 _jwt_secret: str | None = None
+_budget: DailyQueryBudget = DailyQueryBudget(_nlq_config.daily_query_limit)
 
 
 def configure(nlq_config: NLQConfig, engine: NLQEngine | None, valkey: Any = None, jwt_secret: str | None = None) -> None:
     """Wire NLQ config, engine, Valkey, and JWT secret into the router."""
-    global _nlq_config, _engine, _valkey, _jwt_secret
+    global _nlq_config, _engine, _valkey, _jwt_secret, _budget
     _nlq_config = nlq_config
     _engine = engine
     _valkey = valkey
     _jwt_secret = jwt_secret
+    _budget = DailyQueryBudget(nlq_config.daily_query_limit, valkey)
+
+
+def _query_rate_limit() -> str:
+    """``NLQ_RATE_LIMIT`` for the query route; an unparsable value keeps the default rather than failing every request."""
+    configured = str(_nlq_config.rate_limit)
+    try:
+        for part in configured.split(";"):
+            parse_rate_limit(part.strip())
+    except ValueError:
+        return _DEFAULT_RATE_LIMIT
+    return configured
 
 
 class NLQQueryRequest(BaseModel):
@@ -80,6 +99,21 @@ async def _extract_user_id(request: Request) -> str | None:
         return payload.get("sub")
     except Exception:
         return None
+
+
+# Tools that read the signed-in caller's own collection. An answer that used one is about that caller
+# and is never written to the public cache.
+_PERSONAL_TOOLS = frozenset(schema["name"] for schema in get_authenticated_tool_schemas())
+
+
+def _publicly_cacheable(result: NLQResult) -> bool:
+    """Whether an answer may be served to anyone who asks the same question about the same entity.
+
+    Only signed-in callers run queries, so their answers are what fills the public cache that
+    anonymous callers read. An answer qualifies when it used no tool that reads the caller's own
+    collection: it then rests on public catalog data alone.
+    """
+    return not _PERSONAL_TOOLS.intersection(result.tools_used)
 
 
 def _cache_key(query: str, context: dict[str, Any] | None = None) -> str:
@@ -135,17 +169,35 @@ async def nlq_status() -> JSONResponse:
     return JSONResponse(content={"enabled": _nlq_config.is_available})
 
 
-def _refuse(outcome: str, message: str, status_code: int) -> JSONResponse:
+def _refuse(outcome: str, message: str, status_code: int, headers: dict[str, str] | None = None) -> JSONResponse:
     """Answer a query the engine must never see, counting it in its own `api.nlq` span."""
     with api_span(SPAN_NLQ):
         record_nlq_request(outcome)
-    return JSONResponse(content={"error": message}, status_code=status_code)
+    return JSONResponse(content={"error": message}, status_code=status_code, headers=headers)
+
+
+async def _refuse_uncached(user_id: str | None) -> JSONResponse | None:
+    """The refusal for a query that would reach the model, or ``None`` when it may run.
+
+    Running a query spends the operator's model budget, so it takes a signed-in caller (an anonymous
+    caller is answered from the public cache or not at all) and a place in the global daily budget.
+    """
+    if user_id is None:
+        return _refuse(NLQ_UNAUTHENTICATED, "Log in to ask a new question", 401, headers={"WWW-Authenticate": "Bearer"})
+    retry_after = await _budget.try_spend()
+    if retry_after is not None:
+        return _refuse(NLQ_OVER_BUDGET, "The daily question budget is spent; try again tomorrow", 429, headers={"Retry-After": str(retry_after)})
+    return None
 
 
 @router.post("/api/nlq/query")
-@limiter.limit("10/minute")
+@limiter.limit(_query_rate_limit, key_func=caller_key_func)
 async def nlq_query(request: Request, body: NLQQueryRequest) -> Any:
     """Run a natural language query against the knowledge graph.
+
+    Anyone may read an answer from the public cache. A query that is not cached reaches the model, so
+    it needs a signed-in caller and a place in the global daily budget (``NLQ_DAILY_QUERY_LIMIT``).
+    The rate limit is per signed-in user, else per address.
 
     Every path through this endpoint reports its outcome from inside one `api.nlq` span.
     A streaming request opens that span in the event generator rather than here, because
@@ -170,7 +222,8 @@ async def nlq_query(request: Request, body: NLQQueryRequest) -> Any:
     accept = request.headers.get("accept", "")
     wants_stream = "text/event-stream" in accept
 
-    # Check Valkey cache for public (unauthenticated) queries
+    # Anonymous callers read the public cache. Signed-in callers always run, because
+    # their answer may draw on their own collection.
     cached_data: dict[str, Any] | None = None
     if user_id is None and _valkey is not None:
         cache_k = _cache_key(body.query, body.context)
@@ -181,6 +234,14 @@ async def nlq_query(request: Request, body: NLQQueryRequest) -> Any:
                 cached_data["cached"] = True
         except Exception:
             logger.debug("⚠️ NLQ cache read failed", key=cache_k)
+
+    # Only a query the cache cannot answer reaches the model, so only that one needs a
+    # signed-in caller and a place in the daily budget. Checked here, before either
+    # response mode, so a streaming client gets the refusal as a plain HTTP status.
+    if cached_data is None:
+        refusal = await _refuse_uncached(user_id)
+        if refusal is not None:
+            return refusal
 
     # Streaming clients get an event stream regardless of cache state — a cache
     # hit is replayed as synthetic SSE events inside _stream_response.
@@ -217,8 +278,8 @@ async def nlq_query(request: Request, body: NLQQueryRequest) -> Any:
             "cached": False,
         }
 
-        # Cache public results
-        if user_id is None and _valkey is not None:
+        # Cache answers built from public data only, for anonymous callers to read.
+        if _valkey is not None and _publicly_cacheable(result):
             cache_k = _cache_key(body.query, body.context)
             try:
                 await _valkey.setex(cache_k, _nlq_config.cache_ttl, json.dumps(response_data))
@@ -330,13 +391,13 @@ def _stream_response(
                     "cached": False,
                 }
 
-                # Cache public results — mirrors the non-streaming branch below.
-                # This is the only client the production UI uses (nlq.js always sends
-                # Accept: text/event-stream), so without this write the query cache and
-                # its cached-replay path above are permanently unpopulated. Written
+                # Cache answers built from public data only — mirrors the non-streaming
+                # branch. This is the only client the production UI uses (nlq.js always
+                # sends Accept: text/event-stream), so without this write the query cache
+                # and its cached-replay path above are permanently unpopulated. Written
                 # before the "result" yield: a client disconnect raises GeneratorExit
                 # at that yield, and a write placed after it would never run.
-                if user_id is None and _valkey is not None:
+                if _valkey is not None and _publicly_cacheable(result):
                     cache_k = _cache_key(query, context)
                     try:
                         await _valkey.setex(cache_k, _nlq_config.cache_ttl, json.dumps(response_data))

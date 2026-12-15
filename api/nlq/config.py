@@ -12,6 +12,23 @@ DEFAULT_NLQ_MODEL = "claude-sonnet-5-5"
 # as well as the reply. It is a ceiling, not a target: the system prompts keep replies short.
 NLQ_MAX_OUTPUT_TOKENS = 16000
 
+# How many uncached queries may reach the model in one UTC day, across every caller, worker and replica
+# (api/nlq/budget.py). Each one costs up to ``max_iterations`` model turns of up to NLQ_MAX_OUTPUT_TOKENS.
+DEFAULT_NLQ_DAILY_QUERY_LIMIT = 500
+
+
+def _daily_query_limit() -> int:
+    """``NLQ_DAILY_QUERY_LIMIT``; a malformed or negative value keeps the default rather than lifting the cap.
+
+    ``0`` turns the cap off, which an operator has to ask for explicitly.
+    """
+    raw = (getenv("NLQ_DAILY_QUERY_LIMIT") or "").strip()
+    try:
+        value = int(raw)
+    except ValueError:
+        return DEFAULT_NLQ_DAILY_QUERY_LIMIT
+    return value if value >= 0 else DEFAULT_NLQ_DAILY_QUERY_LIMIT
+
 
 @dataclass(frozen=True)
 class NLQConfig:
@@ -24,6 +41,7 @@ class NLQConfig:
     max_query_length: int = 500
     cache_ttl: int = 3600
     rate_limit: str = "10/minute"
+    daily_query_limit: int = DEFAULT_NLQ_DAILY_QUERY_LIMIT
 
     @property
     def is_available(self) -> bool:
@@ -41,4 +59,5 @@ class NLQConfig:
             max_query_length=int(getenv("NLQ_MAX_QUERY_LENGTH", "500")),
             cache_ttl=int(getenv("NLQ_CACHE_TTL", "3600")),
             rate_limit=getenv("NLQ_RATE_LIMIT", "10/minute"),
+            daily_query_limit=_daily_query_limit(),
         )
