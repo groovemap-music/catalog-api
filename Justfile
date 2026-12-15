@@ -93,6 +93,7 @@ generate-golden-set:
 
 build:
     uv build --out-dir dist --clear
+    uv run python scripts/check_sdist.py
 
 install-check: build
     bash scripts/install-check.sh
