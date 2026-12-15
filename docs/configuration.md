@@ -262,7 +262,7 @@ API does not schedule or coordinate ingestion.
 | `SNAPSHOT_MAX_PER_USER` | `50` | Maximum retained snapshots per user |
 | `NLQ_ENABLED` | `false` | Enable natural-language queries |
 | `NLQ_API_KEY` | unset | Provider key; `NLQ_API_KEY_FILE` is supported |
-| `NLQ_MODEL` | `claude-sonnet-4-20250514` | Provider model identifier |
+| `NLQ_MODEL` | `claude-sonnet-5-5` | Provider model identifier |
 | `NLQ_MAX_ITERATIONS` | `5` | Tool-loop limit |
 | `NLQ_MAX_QUERY_LENGTH` | `500` | Input length limit |
 | `NLQ_CACHE_TTL` | `3600` | NLQ cache lifetime in seconds |
@@ -275,6 +275,11 @@ API does not schedule or coordinate ingestion.
 | `LOG_FILE_BACKUP_COUNT` | `5` | Number of rotated log file backups retained |
 | `FORWARDED_ALLOW_IPS` | `172.20.0.0/16` | Trusted proxy addresses for Uvicorn |
 | `GROOVEMAP_SOURCE_REVISION` | build revision | Exact source revision linked from OpenAPI metadata |
+
+When NLQ is enabled and has a key, startup asks the Anthropic Models API for `NLQ_MODEL`. The API
+refuses to start if the provider does not serve that id (retired or misspelled). If the check itself
+cannot run (network failure, provider outage, rejected key), it logs an error and startup continues.
+The same model and client serve the admin extraction-analysis AI prompt.
 
 See the [logging guide](logging-guide.md) for the API's logging behavior.
 

@@ -29,7 +29,7 @@ def _make_config() -> NLQConfig:
     return NLQConfig(
         enabled=True,
         api_key="test-key",
-        model="claude-sonnet-4-20250514",
+        model="claude-sonnet-5-5",
         max_iterations=5,
         max_query_length=500,
         cache_ttl=3600,

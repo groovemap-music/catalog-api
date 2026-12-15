@@ -17,6 +17,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from api.dependencies import require_admin
+from api.nlq.config import DEFAULT_NLQ_MODEL, NLQ_MAX_OUTPUT_TOKENS
 
 
 logger = structlog.get_logger(__name__)
@@ -27,7 +28,7 @@ router = APIRouter()
 _discogs_data_root: Path | None = None
 _musicbrainz_data_root: Path | None = None
 _anthropic_client: Any = None
-_anthropic_model: str = "claude-sonnet-4-20250514"
+_anthropic_model: str = DEFAULT_NLQ_MODEL
 
 # Input-validation patterns — only allow safe characters in version / record_id
 _SAFE_VERSION = re.compile(r"^[a-zA-Z0-9._-]+$")
@@ -111,7 +112,7 @@ def configure(
     discogs_root: str | Path | None = None,
     musicbrainz_root: str | Path | None = None,
     anthropic_client: Any = None,
-    anthropic_model: str = "claude-sonnet-4-20250514",
+    anthropic_model: str = DEFAULT_NLQ_MODEL,
 ) -> None:
     """Initialise module state — called once during app lifespan startup."""
     global _discogs_data_root, _musicbrainz_data_root, _anthropic_client, _anthropic_model
@@ -1123,7 +1124,7 @@ async def _query_ai_prompt(client: Any, model: str, query: _AiPromptQuery) -> st
         model=model,
         system=query.system,
         messages=[{"role": "user", "content": query.user_content}],
-        max_tokens=4096,
+        max_tokens=NLQ_MAX_OUTPUT_TOKENS,
     )
     return "".join(block.text for block in response.content if hasattr(block, "text"))
 
