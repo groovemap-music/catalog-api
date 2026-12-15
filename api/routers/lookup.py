@@ -61,6 +61,7 @@ import api.activity as activity
 from api.dependencies import get_optional_user
 from api.limiter import limiter
 from api.models import LookupMatch, LookupRelease, LookupResponse
+from api.path_identifiers import is_refused_identifier, unknown_route
 from api.queries.lookup_queries import releases_for_native_id, resolve_alias_native_id, resolve_alias_native_ids
 
 
@@ -204,7 +205,7 @@ async def _record_lookup(user_id: str, provider: str, value: str, result_count: 
     )
 
 
-@router.get("/api/lookup/{provider}/{value}")
+@router.get("/api/lookup/{provider}/{value:path}")
 @limiter.limit("30/minute")
 async def lookup_identifier(
     request: Request,  # noqa: ARG001 -- required by slowapi
@@ -221,8 +222,12 @@ async def lookup_identifier(
     to it (ADR 0011's amendment); if the resolved rows name two or more native items, the
     response's ``matches`` names every one of them.
 
+    ``value`` may contain ``/`` (see :mod:`api.path_identifiers`).
+
     Public, and rate limited to 30 requests a minute like search.
     """
+    if is_refused_identifier(value):
+        return unknown_route()
     if _pool is None:
         return JSONResponse(content={"error": "Service not ready"}, status_code=503)
 
