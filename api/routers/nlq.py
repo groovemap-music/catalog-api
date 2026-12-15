@@ -18,7 +18,7 @@ from api.dependencies import validate_token
 from api.limiter import caller_key_func, limiter
 from api.nlq.budget import DailyQueryBudget
 from api.nlq.config import NLQConfig
-from api.nlq.engine import NLQContext, NLQEngine, NLQResult
+from api.nlq.engine import OUTCOME_ANSWERED, NLQContext, NLQEngine, NLQResult
 from api.nlq.suggestions import build_suggestions
 from api.nlq.tools import get_authenticated_tool_schemas
 from api.telemetry import (
@@ -129,6 +129,8 @@ def _publicly_cacheable(result: NLQResult) -> bool:
     anonymous callers read. An answer qualifies when it used no tool that reads the caller's own
     collection: it then rests on public catalog data alone.
     """
+    if result.outcome != OUTCOME_ANSWERED:
+        return False
     return not _PERSONAL_TOOLS.intersection(result.tools_used)
 
 
@@ -295,6 +297,7 @@ async def nlq_query(request: Request, body: NLQQueryRequest) -> Any:
         response_data = {
             "query": body.query,
             "summary": result.summary,
+            "outcome": result.outcome,
             "entities": result.entities,
             "tools_used": result.tools_used,
             "actions": [action.model_dump(by_alias=True, mode="json") for action in result.actions],
@@ -408,6 +411,7 @@ def _stream_response(
                 response_data = {
                     "query": query,
                     "summary": result.summary,
+                    "outcome": result.outcome,
                     "entities": result.entities,
                     "tools_used": result.tools_used,
                     "actions": actions_payload,

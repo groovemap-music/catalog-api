@@ -1119,6 +1119,15 @@ async def _prepare_ai_prompt_query(context: _VersionContext, rules: list[_RuleSe
     return _AiPromptQuery(system=_AI_SYSTEM_PROMPT, user_content=user_content)
 
 
+class AIPromptUnavailableError(Exception):
+    """The model gave no usable prompt; ``reason`` is a named, user-visible outcome."""
+
+    def __init__(self, reason: str, detail: str) -> None:
+        super().__init__(detail)
+        self.reason = reason
+        self.detail = detail
+
+
 async def _query_ai_prompt(client: Any, model: str, query: _AiPromptQuery) -> str:
     response = await client.messages.create(
         model=model,
@@ -1126,7 +1135,17 @@ async def _query_ai_prompt(client: Any, model: str, query: _AiPromptQuery) -> st
         messages=[{"role": "user", "content": query.user_content}],
         max_tokens=NLQ_MAX_OUTPUT_TOKENS,
     )
-    return "".join(block.text for block in response.content if hasattr(block, "text"))
+    if response.stop_reason == "refusal":
+        logger.warning("⚠️ AI prompt generation refused by the model", stop_reason="refusal")
+        raise AIPromptUnavailableError("refused", "The model declined to analyze these violations")
+    text = "".join(block.text for block in response.content if hasattr(block, "text"))
+    if response.stop_reason == "max_tokens":
+        logger.warning("⚠️ AI prompt generation truncated at max_tokens", stop_reason="max_tokens")
+        raise AIPromptUnavailableError("truncated", "The generated prompt was cut short at the length limit; select fewer rules")
+    if not text.strip():
+        logger.warning("⚠️ AI prompt generation returned no text", stop_reason=str(response.stop_reason))
+        raise AIPromptUnavailableError("empty", "The model returned an empty reply")
+    return text
 
 
 @router.post("/api/admin/extraction-analysis/{version}/generate-ai-prompt")
@@ -1145,6 +1164,8 @@ async def generate_ai_prompt(
     try:
         prompt_text = await _query_ai_prompt(_anthropic_client, _anthropic_model, query)
         return JSONResponse(content={"prompt": prompt_text, "ai_generated": True})
+    except AIPromptUnavailableError as exc:
+        raise HTTPException(status_code=502, detail={"reason": exc.reason, "message": exc.detail}) from None
     except Exception:
         logger.exception("❌ AI prompt generation failed")
         raise HTTPException(status_code=502, detail="AI prompt generation failed") from None
