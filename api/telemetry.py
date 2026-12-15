@@ -98,7 +98,9 @@ IMPRESSION_EVENT_LABEL = "impression"
 NLQ_CACHED = "cached"
 NLQ_ERROR = "error"
 NLQ_INVALID = "invalid"
+NLQ_OVER_BUDGET = "over_budget"
 NLQ_SUCCESS = "success"
+NLQ_UNAUTHENTICATED = "unauthenticated"
 NLQ_UNAVAILABLE = "unavailable"
 
 # Identity ledger refresh outcomes (`api/ledger_refresh.py`). The counter's other attribute,

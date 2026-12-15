@@ -266,7 +266,9 @@ API does not schedule or coordinate ingestion.
 | `NLQ_MAX_ITERATIONS` | `5` | Tool-loop limit |
 | `NLQ_MAX_QUERY_LENGTH` | `500` | Input length limit |
 | `NLQ_CACHE_TTL` | `3600` | NLQ cache lifetime in seconds |
-| `NLQ_RATE_LIMIT` | `10/minute` | Per-client rate limit |
+| `NLQ_RATE_LIMIT` | `10/minute` | Query rate limit per signed-in user, else per client address; an unparsable value keeps the default |
+| `NLQ_DAILY_QUERY_LIMIT` | `500` | Uncached queries that may reach the model per UTC day, across all workers and replicas (counted in Valkey); `0` turns the cap off, a malformed or negative value keeps the default |
+| `NLQ_USER_DAILY_QUERY_LIMIT` | `50` | Uncached queries one signed-in user may run per UTC day, checked before `NLQ_DAILY_QUERY_LIMIT` so one account cannot spend everyone's day; `0` turns it off, a malformed or negative value keeps the default |
 | `LOG_LEVEL` | `INFO` | API and server log level |
 | `ENVIRONMENT` | `development` | Deployment name written as the `environment` field of every log record |
 | `LOG_FILE` | `/logs/api.log` | Log file path; empty disables the file. An unwritable path falls back to console logging with one warning |

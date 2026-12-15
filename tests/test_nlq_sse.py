@@ -220,15 +220,14 @@ async def test_streaming_query_writes_valkey_cache_for_anonymous_user() -> None:
 
 
 @pytest.mark.asyncio
-async def test_streaming_query_does_not_cache_for_authenticated_user() -> None:
-    """Regression: mirror the non-streaming branch's
-    user_id is None guard: authenticated results must never populate the
-    public query cache."""
+async def test_streaming_query_does_not_cache_an_answer_from_the_callers_collection() -> None:
+    """Regression: mirror the non-streaming branch's guard: an answer that read the
+    signed-in caller's own collection must never populate the public query cache."""
     from api.nlq.engine import NLQResult
     from api.routers import nlq as nlq_router
 
     engine = MagicMock()
-    engine.run = AsyncMock(return_value=NLQResult(summary="private answer", entities=[], tools_used=[], actions=[]))
+    engine.run = AsyncMock(return_value=NLQResult(summary="private answer", entities=[], tools_used=["search", "get_collection_stats"], actions=[]))
     nlq_router._engine = engine
 
     mock_valkey = AsyncMock()
@@ -244,6 +243,32 @@ async def test_streaming_query_does_not_cache_for_authenticated_user() -> None:
 
     result = next(event for event in events if event.get("event") == "result")
     assert json.loads(result["data"])["summary"] == "private answer"
+
+
+@pytest.mark.asyncio
+async def test_streaming_query_caches_a_signed_in_answer_built_from_public_data() -> None:
+    """Only signed-in callers run queries, so their public-data answers are what fill the
+    public cache anonymous callers read; without this write the cache stays empty."""
+    from api.nlq.engine import NLQResult
+    from api.routers import nlq as nlq_router
+
+    engine = MagicMock()
+    engine.run = AsyncMock(return_value=NLQResult(summary="Quincy Jones", entities=[], tools_used=["search"], actions=[]))
+    nlq_router._engine = engine
+
+    mock_valkey = AsyncMock()
+    original_valkey = nlq_router._valkey
+    nlq_router._valkey = mock_valkey
+    try:
+        response = nlq_router._stream_response("who produced Thriller", "user-123", None)
+        _ = [event async for event in response.body_iterator]
+    finally:
+        nlq_router._valkey = original_valkey
+
+    mock_valkey.setex.assert_awaited_once()
+    key, _ttl, payload = mock_valkey.setex.await_args.args
+    assert key == nlq_router._cache_key("who produced Thriller", None)
+    assert json.loads(payload)["summary"] == "Quincy Jones"
 
 
 @pytest.mark.asyncio

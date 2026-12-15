@@ -73,6 +73,8 @@ AUTH_FAMILIES: Final[tuple[str, ...]] = (
     "import_cache:",
     "legacy-keys:",
     "genre-tree:",
+    # The NLQ daily spend counter (api/nlq/budget.py): evicting it would reset the day's spend to zero.
+    "nlq-budget:",
 )
 
 _REPORT_INTERVAL_S: Final = 60.0

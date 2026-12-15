@@ -112,6 +112,8 @@ def mock_valkey() -> AsyncMock:
     valkey.zcard = AsyncMock(return_value=0)
     valkey.zadd = AsyncMock(return_value=1)
     valkey.expire = AsyncMock(return_value=True)
+    # The NLQ daily budget counter (api/nlq/budget.py): the first query of the day.
+    valkey.incr = AsyncMock(return_value=1)
     valkey.delete = AsyncMock()
     valkey.aclose = AsyncMock()
     return valkey

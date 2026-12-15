@@ -1140,7 +1140,21 @@ Natural language query interface for the knowledge graph. Translates plain Engli
 | ------ | ----------------------- | ------------- | ---------- | ---------------------------------------------- |
 | GET    | `/api/nlq/suggestions`  | No            | 100/min    | Dynamic suggested queries for the Ask pill    |
 | GET    | `/api/nlq/status`       | No            | —          | Check NLQ service availability                |
-| POST   | `/api/nlq/query`        | Optional      | 10/min     | Execute a natural language query (supports SSE streaming; personalized when a Bearer token is supplied) |
+| POST   | `/api/nlq/query`        | Yes, unless cached | 10/min per user, else per address | Execute a natural language query (supports SSE streaming; personalized when a Bearer token is supplied) |
+
+**Who may run a query.** A query that reaches the model spends the operator's model budget, so
+`/api/nlq/query` answers an anonymous caller only from the public answer cache. An anonymous query that
+is not cached gets `401` with `{"error": "Log in to ask a new question"}`; streaming clients get the
+same plain status before any event stream. Signed-in queries always run, and a signed-in answer that
+used only public catalog data (none of the collection tools) is written to the public cache for
+anonymous callers to read; an answer that read the caller's own collection never is. Every query that
+runs takes one place in the caller's own daily allowance (`NLQ_USER_DAILY_QUERY_LIMIT`, default 50
+per UTC day) and one in a global daily budget shared by all workers and replicas
+(`NLQ_DAILY_QUERY_LIMIT`, default 500 per UTC day). The allowance is checked first, so one account
+cannot spend everyone's day. Once either is spent, uncached queries get `429` with a `Retry-After`
+of the seconds until UTC midnight, while cached answers are still served. The rate limit
+(`NLQ_RATE_LIMIT`) is per signed-in user, else per client address. Every `limit` (and `search`'s
+`offset`) the model passes to a tool is clamped to the bounds of the matching REST route.
 
 **Query parameters for `/api/nlq/suggestions`:**
 
