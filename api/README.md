@@ -573,6 +573,9 @@ All graph query endpoints are served by the API and consumed by
 | GET    | `/api/node/{node_id}` | No            | —          | Get full details for a node          |
 | GET    | `/api/trends`         | No            | —          | Get time-series release counts       |
 
+**Slashes in `node_id`:** `node_id` may contain `/` (a genre such as `Funk / Soul`), sent either as `%2F` or as
+written. A `node_id` that is empty or has a `.` or `..` segment is refused with the `404` an unknown route gets.
+
 **Labels sharing a name:** `/api/explore`, `/api/expand` and `/api/trends` accept `id=<label id>` with `type=label` and then
 serve that one label. Without it, a name that matches exactly one label works as before; a name shared by several labels
 answers `409` with `candidates` (`id`, `name`) so the caller can retry with `id`. Response shapes are unchanged.
@@ -947,6 +950,8 @@ in hand rather than signed in.
 mints. `value` is normalized with that namespace's declared rule before it is looked up (a
 barcode's grouping spaces or dashes, for instance, don't matter). An unminted namespace is
 `400`; a value no alias carries, or whose alias points at no loaded release row, is `404`.
+`value` may contain `/`, sent either as `%2F` or as written; an empty value, or one with a `.`
+or `..` segment, is refused with the `404` an unknown route gets.
 
 **Barcode equivalence ([ADR 0011's "UPC-A and EAN-13 are one GTIN at lookup" amendment](https://github.com/groovemap-music/design/blob/main/docs/adr/0011-catalog-identifiers-and-manufacturing-credits.md#2026-09-25-upc-a-and-ean-13-are-one-gtin-at-lookup-no-alias-is-re-keyed)):**
 GS1 treats GTIN-12, GTIN-13, and GTIN-14 as one number space — a shorter GTIN is the same GTIN

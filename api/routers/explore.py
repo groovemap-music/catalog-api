@@ -20,6 +20,7 @@ from api.cache_budget import store_within_budget
 from api.dependencies import get_optional_user
 from api.limiter import caller_key_func, limit_for, limiter
 from api.models import PathNode, PathResponse
+from api.path_identifiers import is_refused_identifier, unknown_route
 from api.queries import collaborator_queries
 from api.queries.neo4j_queries import (
     AUTOCOMPLETE_DISPATCH,
@@ -618,11 +619,14 @@ async def _resolve_release_blocks(release_id: str) -> dict[str, Any]:
     return await get_release_catalog_blocks(_pg_pool, release_id)
 
 
-@router.get("/api/node/{node_id}")
+@router.get("/api/node/{node_id:path}")
 async def get_node_details(
     node_id: str,
     type: str = Query("artist"),
 ) -> JSONResponse:
+    """Return one node's details. ``node_id`` may contain ``/`` (see :mod:`api.path_identifiers`)."""
+    if is_refused_identifier(node_id):
+        return unknown_route()
     if not _neo4j_driver:
         return JSONResponse(content={"error": "Service not ready"}, status_code=503)
     entity_type = type.lower()
