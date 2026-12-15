@@ -8,13 +8,13 @@ import json
 from typing import Any
 
 import structlog
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 from limits import parse as parse_rate_limit
 from pydantic import BaseModel, field_validator
 from sse_starlette.sse import EventSourceResponse
 
-from api.dependencies import validate_token
+from api.dependencies import authenticate_app_token, is_app_token, validate_token
 from api.limiter import caller_key_func, limiter
 from api.nlq.budget import DailyQueryBudget
 from api.nlq.config import NLQConfig
@@ -115,6 +115,22 @@ async def _extract_user_id(request: Request) -> str | None:
         return payload.get("sub")
     except Exception:
         return None
+
+
+NLQ_SCOPE = "nlq:query"
+
+
+async def _resolve_caller(request: Request) -> str | None:
+    """The owner's user id for a Bearer app token holding `nlq:query`, else the JWT user id (or ``None``).
+
+    Raises ``HTTPException`` (401) for an app token that is unknown, revoked or lacks the scope. The daily
+    allowance keys on this id, so a delegated client spends its owner's allowance like the owner's login.
+    """
+    auth_header = request.headers.get("authorization", "")
+    if auth_header.lower().startswith("bearer ") and is_app_token(auth_header[7:].strip()):
+        auth = await authenticate_app_token(auth_header[7:].strip(), [NLQ_SCOPE], missing_scope_status=401)
+        return auth.user_id
+    return await _extract_user_id(request)
 
 
 # Tools that read the signed-in caller's own collection. An answer that used one is about that caller
@@ -238,8 +254,12 @@ async def nlq_query(request: Request, body: NLQQueryRequest) -> Any:
     if not _nlq_config.is_available or _engine is None:
         return _refuse(NLQ_UNAVAILABLE, "NLQ is not available", 503)
 
-    # Extract optional user_id from Bearer token
-    user_id = await _extract_user_id(request)
+    # Extract optional user_id from a Bearer JWT or an `nlq:query` app token. A presented app token is
+    # never silently downgraded to an anonymous caller: a revoked or unscoped one is refused outright.
+    try:
+        user_id = await _resolve_caller(request)
+    except HTTPException:
+        return _refuse(NLQ_UNAUTHENTICATED, "Invalid, revoked or unscoped app token", 401, headers={"WWW-Authenticate": "Bearer"})
 
     # Determine the response mode BEFORE consulting the cache. A streaming client
     # must ALWAYS receive an event stream — never a plain JSON cache body, which

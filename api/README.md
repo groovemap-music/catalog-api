@@ -883,6 +883,7 @@ mint time with a `400`.
 | `observations:read`  | `GET /api/user/copies/{copy_id}/observations`      |
 | `observations:write` | `POST /api/user/copies/{copy_id}/observations`     |
 | `fit:read`           | `GET /api/fit/release/{release_id}` (capped profile only; see [Recommendations](#recommendations)) |
+| `nlq:query`          | `POST /api/nlq/query` (counted against the token owner's daily allowance; see [Natural language query](#natural-language-queries-nlq)) |
 
 No scope reaches `POST /api/user/erasure` or `GET /api/user/export`.
 
@@ -1159,9 +1160,9 @@ Natural language query interface for the knowledge graph. Translates plain Engli
 | ------ | ----------------------- | ------------- | ---------- | ---------------------------------------------- |
 | GET    | `/api/nlq/suggestions`  | No            | 100/min    | Dynamic suggested queries for the Ask pill    |
 | GET    | `/api/nlq/status`       | No            | —          | Check NLQ service availability                |
-| POST   | `/api/nlq/query`        | Yes, unless cached | 10/min per user, else per address | Execute a natural language query (supports SSE streaming; personalized when a Bearer token is supplied) |
+| POST   | `/api/nlq/query`        | JWT or `nlq:query` token, unless cached | 10/min per user, else per address | Execute a natural language query (supports SSE streaming; personalized when a Bearer token is supplied) |
 
-**Who may run a query.** A query that reaches the model spends the operator's model budget, so
+**Who may run a query.** A delegated client may present an app token with the `nlq:query` scope instead of a session: the query is counted against the token owner's daily allowance and the global budget exactly as the owner's own login would be, with the same `429` and `Retry-After`. A revoked, unknown or unscoped app token gets `401`, even for a question the cache could answer. A query that reaches the model spends the operator's model budget, so
 `/api/nlq/query` answers an anonymous caller only from the public answer cache. An anonymous query that
 is not cached gets `401` with `{"error": "Log in to ask a new question"}`; streaming clients get the
 same plain status before any event stream. Signed-in queries always run, and a signed-in answer that

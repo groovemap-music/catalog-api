@@ -53,6 +53,10 @@ ALLOWED_SCOPES = frozenset(
         # than folded into `collection:read`: a kiosk that scores a record in a shop has
         # no business listing what the collector owns.
         "fit:read",
+        # Asking a natural-language question spends the operator's model budget, so a delegated
+        # client (mcp-server nlq_query) holds it on its own scope. The question counts against the
+        # token owner's daily allowance exactly as the owner's own login would.
+        "nlq:query",
     }
 )
 
