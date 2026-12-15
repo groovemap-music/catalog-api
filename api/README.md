@@ -828,8 +828,9 @@ else's copy is the same either way.
 First-party behavioural events, recommendation impression tracking, consent, and GDPR-style
 erasure and export, per [ADR 0010](https://github.com/groovemap-music/design/blob/main/docs/adr/0010-first-party-events-consent-and-deletion.md).
 See [Native identity and first-party activity](../docs/identity-and-activity.md) for the
-recorder's emission points (search, recommendations, sync), the erasure procedure and its
-cross-store failure reporting, and the export's NDJSON section order.
+recorder's emission points (search, recommendations, sync), the erasure procedure, how an
+erasure whose Neo4j or Valkey step failed stays open and is retried until it completes, and the
+export's NDJSON section order.
 
 | Method | Path                          | Auth Required                  | Description                                                      |
 | ------ | ----------------------------- | ------------------------------ | ---------------------------------------------------------------- |
@@ -838,6 +839,7 @@ cross-store failure reporting, and the export's NDJSON section order.
 | PUT    | `/api/user/consent/{purpose}` | JWT or `consent:write` token   | Grant or revoke consent for one purpose                          |
 | POST   | `/api/user/erasure`           | JWT only                       | Erase everything keyed to the caller, across every store         |
 | GET    | `/api/user/export`            | JWT only                       | Stream everything keyed to the caller as NDJSON                  |
+| POST   | `/api/admin/erasures/retry`   | Admin JWT                      | Run the Neo4j and Valkey steps incomplete erasures still owe, now |
 
 A delegated agent reports outcomes and reads consent with a scoped app token instead of a
 session, and the recorder sees the token owner's id — so the row is identical to one the

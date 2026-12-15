@@ -124,6 +124,7 @@ class TestPoolOpenedBeforeHealthy:
                 patch("api.api._start_import_cache_watch"),
                 patch("api.api._start_explore_hubs"),
                 patch("api.api._start_genre_tree_refresh"),
+                patch("api.api._start_erasure_retry"),
             ):
                 app = MagicMock()
                 await api_module._start_service(app)

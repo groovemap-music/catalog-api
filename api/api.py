@@ -415,6 +415,7 @@ async def _start_service(_app: FastAPI) -> _LifecycleResources:
     _start_import_cache_watch(_app, config, pool, valkey, neo4j)
     _start_explore_hubs(_app, config, valkey, _neo4j)
     _start_genre_tree_refresh(_app, config, valkey, _neo4j)
+    _start_erasure_retry(_app, config)
     return _LifecycleResources(health_server=health_server, anthropic_client=anthropic_client)
 
 
@@ -474,6 +475,16 @@ def _start_genre_tree_refresh(_app: FastAPI, config: ApiConfig, valkey: Any, neo
     logger.info("🌳 Genre tree refresh started", interval=config.genre_tree_refresh_interval, max_age=config.genre_tree_max_age)
 
 
+def _start_erasure_retry(_app: FastAPI, config: ApiConfig) -> None:
+    """Start the loop that finishes erasures whose Neo4j or Valkey step failed (api/routers/activity.py).
+
+    Always on: an erasure the account holder has asked for, and can no longer ask for again,
+    is not something an operator should have to remember to enable.
+    """
+    _app.state.erasure_retry_task = asyncio.create_task(_activity_router.run_erasure_retry_loop(config.erasure_retry_interval))
+    logger.info("🧹 Erasure retry loop started", interval=config.erasure_retry_interval)
+
+
 def _start_ledger_refresh(_app: FastAPI, config: ApiConfig, pool: Any) -> None:
     """Start the identity ledger's change-detection poll when it is enabled (api/ledger_refresh.py)."""
     _app.state.ledger_refresh_task = None
@@ -525,6 +536,9 @@ async def _stop_service(_app: FastAPI, resources: _LifecycleResources) -> None:
     genre_tree_task = getattr(_app.state, "genre_tree_task", None)
     if isinstance(genre_tree_task, asyncio.Task):
         await _cancel_tasks([genre_tree_task])
+    erasure_retry_task = getattr(_app.state, "erasure_retry_task", None)
+    if isinstance(erasure_retry_task, asyncio.Task):
+        await _cancel_tasks([erasure_retry_task])
     if _neo4j:
         await _neo4j.close()
     if _pool:
