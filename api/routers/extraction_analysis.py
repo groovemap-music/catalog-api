@@ -100,8 +100,8 @@ _parsing_error_cache: _SingleFlightTTLCache[dict[str, Any]] = _SingleFlightTTLCa
 
 
 class _RuleSelection(BaseModel):
-    rule: str = Field(..., pattern=r"^[a-zA-Z0-9_-]+$")
-    entity_type: str = Field(..., pattern=r"^[a-z-]+$")
+    rule: str = Field(..., max_length=128, pattern=r"^[a-zA-Z0-9_-]+$")
+    entity_type: str = Field(..., max_length=64, pattern=r"^[a-z-]+$")
 
 
 class PromptContextRequest(BaseModel):

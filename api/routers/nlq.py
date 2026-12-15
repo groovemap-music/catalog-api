@@ -11,7 +11,7 @@ import structlog
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 from limits import parse as parse_rate_limit
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 from sse_starlette.sse import EventSourceResponse
 
 from api.dependencies import validate_token
@@ -73,11 +73,27 @@ def _query_rate_limit() -> str:
     return configured
 
 
+# The entity the caller is viewing: an id or a name (mcp-server caps names at 500) and its kind.
+_CONTEXT_LIMITS = {"entity_id": 500, "entity_type": 32}
+
+
 class NLQQueryRequest(BaseModel):
     """Request body for NLQ query endpoint."""
 
     query: str
     context: dict[str, Any] | None = None
+
+    @field_validator("context")
+    @classmethod
+    def bound_entity_context(cls, v: dict[str, Any] | None) -> dict[str, Any] | None:
+        """Bound the two context values the engine copies into the model prompt and the cache key."""
+        for key, limit in _CONTEXT_LIMITS.items():
+            value = (v or {}).get(key)
+            if value is None:
+                continue
+            if not isinstance(value, str | int) or len(str(value)) > limit:
+                raise ValueError(f"context.{key} must be a string of at most {limit} characters")
+        return v
 
 
 async def _extract_user_id(request: Request) -> str | None:
