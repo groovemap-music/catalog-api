@@ -124,3 +124,36 @@ def test_the_global_cap_still_applies_to_a_token(
 
     assert (first.status_code, second.status_code) == (200, 429)
     assert "Retry-After" in second.headers
+
+
+def test_the_scope_alone_never_unlocks_the_callers_collection_tools(
+    test_client: TestClient,
+    engine: MagicMock,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`nlq:query` spends the owner's allowance; reading their collection still takes `collection:read`."""
+    _install(monkeypatch, _row(["nlq:query"]))
+    test_client.post("/api/nlq/query", json=QUERY, headers=HEADERS)
+    assert engine.run.call_args.args[1].personal_tools is False
+
+    _install(monkeypatch, _row(["nlq:query", "collection:read"]))
+    test_client.post("/api/nlq/query", json=QUERY, headers=HEADERS)
+    assert engine.run.call_args.args[1].personal_tools is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("personal", "expect_personal"), [(False, False), (True, True)])
+async def test_the_engine_offers_collection_tools_only_with_personal_tools(personal: bool, expect_personal: bool) -> None:
+    from api.nlq.engine import NLQContext, NLQEngine
+    from api.nlq.tools import NLQToolRunner, get_authenticated_tool_schemas
+    from tests.nlq.test_engine import _make_client, _make_config, _make_text_response
+
+    client = _make_client()
+    client.messages.create.return_value = _make_text_response("ok")
+    nlq_engine = NLQEngine(config=_make_config(), client=client, tool_runner=MagicMock(spec=NLQToolRunner))
+    personal_names = {s["name"] for s in get_authenticated_tool_schemas()}
+
+    await nlq_engine.run("q", NLQContext(user_id="u", personal_tools=personal))
+
+    offered = {t["name"] for t in client.messages.create.call_args.kwargs["tools"]}
+    assert bool(offered & personal_names) is expect_personal

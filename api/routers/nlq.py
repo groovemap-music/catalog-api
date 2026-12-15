@@ -120,8 +120,12 @@ async def _extract_user_id(request: Request) -> str | None:
 NLQ_SCOPE = "nlq:query"
 
 
-async def _resolve_caller(request: Request) -> str | None:
-    """The owner's user id for a Bearer app token holding `nlq:query`, else the JWT user id (or ``None``).
+async def _resolve_caller(request: Request) -> tuple[str | None, bool]:
+    """``(user_id, personal_tools)``: the owner of a Bearer app token holding `nlq:query`, else the JWT user (or ``None``).
+
+    ``personal_tools`` says whether the answer may read that user's own collection: always for a JWT, and for an
+    app token only when it also holds `collection:read`, so `nlq:query` alone never widens into a read of the
+    collection (the same separation `fit:read` keeps).
 
     Raises ``HTTPException`` (401) for an app token that is unknown, revoked or lacks the scope. The daily
     allowance keys on this id, so a delegated client spends its owner's allowance like the owner's login.
@@ -129,8 +133,8 @@ async def _resolve_caller(request: Request) -> str | None:
     auth_header = request.headers.get("authorization", "")
     if auth_header.lower().startswith("bearer ") and is_app_token(auth_header[7:].strip()):
         auth = await authenticate_app_token(auth_header[7:].strip(), [NLQ_SCOPE], missing_scope_status=401)
-        return auth.user_id
-    return await _extract_user_id(request)
+        return auth.user_id, "collection:read" in auth.scopes
+    return await _extract_user_id(request), True
 
 
 # Tools that read the signed-in caller's own collection. An answer that used one is about that caller
@@ -257,7 +261,7 @@ async def nlq_query(request: Request, body: NLQQueryRequest) -> Any:
     # Extract optional user_id from a Bearer JWT or an `nlq:query` app token. A presented app token is
     # never silently downgraded to an anonymous caller: a revoked or unscoped one is refused outright.
     try:
-        user_id = await _resolve_caller(request)
+        user_id, personal_tools = await _resolve_caller(request)
     except HTTPException:
         return _refuse(NLQ_UNAUTHENTICATED, "Invalid, revoked or unscoped app token", 401, headers={"WWW-Authenticate": "Bearer"})
 
@@ -291,7 +295,7 @@ async def nlq_query(request: Request, body: NLQQueryRequest) -> Any:
     # Streaming clients get an event stream regardless of cache state — a cache
     # hit is replayed as synthetic SSE events inside _stream_response.
     if wants_stream:
-        return _stream_response(body.query, user_id, body.context, cached=cached_data)
+        return _stream_response(body.query, user_id, body.context, cached=cached_data, personal_tools=personal_tools)
 
     with api_span(SPAN_NLQ):
         if cached_data is not None:
@@ -301,6 +305,7 @@ async def nlq_query(request: Request, body: NLQQueryRequest) -> Any:
         # Build context
         ctx = NLQContext(
             user_id=user_id,
+            personal_tools=personal_tools,
             current_entity_id=body.context.get("entity_id") if body.context else None,
             current_entity_type=body.context.get("entity_type") if body.context else None,
         )
@@ -340,6 +345,7 @@ def _stream_response(
     user_id: str | None,
     context: dict[str, Any] | None,
     cached: dict[str, Any] | None = None,
+    personal_tools: bool = True,
 ) -> EventSourceResponse:
     """Return an SSE EventSourceResponse that streams NLQ status and result.
 
@@ -378,6 +384,7 @@ def _stream_response(
 
             ctx = NLQContext(
                 user_id=user_id,
+                personal_tools=personal_tools,
                 current_entity_id=context.get("entity_id") if context else None,
                 current_entity_type=context.get("entity_type") if context else None,
             )
