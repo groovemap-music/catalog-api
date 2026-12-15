@@ -18,8 +18,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 import api.routers.nlq as nlq_router
-from api.nlq.budget import DailyQueryBudget, seconds_until_reset
-from api.nlq.config import DEFAULT_NLQ_DAILY_QUERY_LIMIT, NLQConfig
+from api.nlq.budget import DailyQueryBudget, Refusal, seconds_until_reset
+from api.nlq.config import DEFAULT_NLQ_DAILY_QUERY_LIMIT, DEFAULT_NLQ_USER_DAILY_QUERY_LIMIT, NLQConfig
 from api.nlq.engine import NLQResult
 from api.valkey_routing import is_cache_name
 from tests.conftest import make_test_jwt
@@ -118,6 +118,24 @@ class TestDailyBudget:
         assert 1 <= int(refused.headers["Retry-After"]) <= 24 * 60 * 60
         assert engine.run.await_count == 2
 
+    def test_one_user_past_their_allowance_leaves_the_shared_budget_to_everyone_else(
+        self, test_client: TestClient, engine: MagicMock, auth_headers: dict[str, str]
+    ) -> None:
+        """One account at the rate limit could otherwise spend the whole day's budget and shut everyone out."""
+        nlq_router._budget = DailyQueryBudget(3, per_user_limit=1)
+        other = {"Authorization": f"Bearer {make_test_jwt(user_id='someone-else')}"}
+
+        first = test_client.post("/api/nlq/query", json=QUERY, headers=auth_headers)
+        over = [test_client.post("/api/nlq/query", json=QUERY, headers=auth_headers) for _ in range(3)]
+        theirs = test_client.post("/api/nlq/query", json=QUERY, headers=other)
+
+        assert first.status_code == 200
+        assert [r.status_code for r in over] == [429, 429, 429]
+        assert over[0].json() == {"error": "You have asked today's allowance of new questions; try again tomorrow"}
+        assert int(over[0].headers["Retry-After"]) >= 1
+        assert theirs.status_code == 200, "the over-allowance attempts must not have taken from the shared budget"
+        assert engine.run.await_count == 2
+
     def test_a_streaming_query_past_the_budget_is_refused_before_any_stream(
         self, test_client: TestClient, engine: MagicMock, auth_headers: dict[str, str]
     ) -> None:
@@ -131,7 +149,7 @@ class TestDailyBudget:
 
     def test_a_cached_answer_is_served_and_costs_nothing_when_the_budget_is_spent(self, test_client: TestClient, engine: MagicMock) -> None:
         budget = DailyQueryBudget(1)
-        budget._local_day, budget._local_count = datetime.now(UTC).date(), 1  # already spent today
+        budget._local_day, budget._local_counts = datetime.now(UTC).date(), {"all": 1}  # already spent today
         nlq_router._budget = budget
         cached = {"query": QUERY["query"], "summary": "Quincy Jones.", "entities": [], "tools_used": ["search"], "actions": []}
         nlq_router._valkey = AsyncMock()
@@ -140,15 +158,16 @@ class TestDailyBudget:
         response = test_client.post("/api/nlq/query", json=QUERY)
 
         assert response.status_code == 200
-        assert budget._local_count == 1
+        assert budget._local_counts == {"all": 1}
         engine.run.assert_not_called()
 
     def test_configure_builds_the_budget_from_the_config_and_shared_valkey(self) -> None:
         saved = (nlq_router._nlq_config, nlq_router._engine, nlq_router._valkey, nlq_router._jwt_secret, nlq_router._budget)
         store = fakeredis.FakeAsyncRedis()
         try:
-            nlq_router.configure(NLQConfig(daily_query_limit=7), None, store)
+            nlq_router.configure(NLQConfig(daily_query_limit=7, user_daily_query_limit=2), None, store)
             assert nlq_router._budget.limit == 7
+            assert nlq_router._budget.per_user_limit == 2
             assert nlq_router._budget._valkey is store
         finally:
             nlq_router._nlq_config, nlq_router._engine, nlq_router._valkey, nlq_router._jwt_secret, nlq_router._budget = saved
@@ -163,15 +182,15 @@ class TestBudgetCounter:
         worker_a = DailyQueryBudget(3, fakeredis.FakeAsyncRedis(server=server))
         worker_b = DailyQueryBudget(3, fakeredis.FakeAsyncRedis(server=server))
 
-        results = [await worker.try_spend(self.NOON) for worker in (worker_a, worker_b, worker_a, worker_b)]
+        results = [await worker.try_spend(now=self.NOON) for worker in (worker_a, worker_b, worker_a, worker_b)]
 
-        assert results == [None, None, None, 12 * 60 * 60]
+        assert results == [None, None, None, Refusal("all", 12 * 60 * 60)]
 
     @pytest.mark.asyncio
     async def test_the_counter_expires_and_lives_on_the_noeviction_instance(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("VALKEY_KEY_PREFIX", "groovemap:")
         store = fakeredis.FakeAsyncRedis(decode_responses=True)
-        await DailyQueryBudget(3, store).try_spend(self.NOON)
+        await DailyQueryBudget(3, store).try_spend(now=self.NOON)
 
         [key] = await store.keys("*")
         assert key == "groovemap:nlq-budget:2026-12-14"
@@ -179,29 +198,50 @@ class TestBudgetCounter:
         assert not is_cache_name(key), "an evicted counter would reset the day's spend to zero"
 
     @pytest.mark.asyncio
+    async def test_each_user_has_their_own_shared_allowance_checked_before_the_global_budget(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("VALKEY_KEY_PREFIX", "groovemap:")
+        store = fakeredis.FakeAsyncRedis(decode_responses=True)
+        worker_a = DailyQueryBudget(10, store, per_user_limit=2)
+        worker_b = DailyQueryBudget(10, fakeredis.FakeAsyncRedis(connection_pool=store.connection_pool), per_user_limit=2)
+
+        alice = [await worker.try_spend("alice", now=self.NOON) for worker in (worker_a, worker_b, worker_a)]
+        bob = await worker_b.try_spend("bob", now=self.NOON)
+
+        assert alice == [None, None, Refusal("user", 12 * 60 * 60)]
+        assert bob is None
+        assert await store.get("groovemap:nlq-budget:2026-12-14:user:alice") == "3"
+        assert await store.get("groovemap:nlq-budget:2026-12-14") == "3", "alice's refused attempt took nothing from the shared budget"
+        assert not is_cache_name("groovemap:nlq-budget:2026-12-14:user:alice")
+
+    @pytest.mark.asyncio
+    async def test_a_zero_per_user_limit_leaves_only_the_global_cap(self) -> None:
+        budget = DailyQueryBudget(2, per_user_limit=0)
+        assert [await budget.try_spend("alice", now=self.NOON) for _ in range(3)] == [None, None, Refusal("all", 12 * 60 * 60)]
+
+    @pytest.mark.asyncio
     async def test_a_new_utc_day_starts_a_new_budget(self) -> None:
         budget = DailyQueryBudget(1, fakeredis.FakeAsyncRedis())
-        assert await budget.try_spend(self.NOON) is None
-        assert await budget.try_spend(self.NOON) is not None
-        assert await budget.try_spend(datetime(2026, 12, 15, 0, 0, 1, tzinfo=UTC)) is None
+        assert await budget.try_spend(now=self.NOON) is None
+        assert await budget.try_spend(now=self.NOON) is not None
+        assert await budget.try_spend(now=datetime(2026, 12, 15, 0, 0, 1, tzinfo=UTC)) is None
 
     @pytest.mark.asyncio
     async def test_without_valkey_the_cap_still_applies_per_process(self) -> None:
         budget = DailyQueryBudget(2)
-        assert [await budget.try_spend(self.NOON) for _ in range(3)] == [None, None, 12 * 60 * 60]
+        assert [await budget.try_spend(now=self.NOON) for _ in range(3)] == [None, None, Refusal("all", 12 * 60 * 60)]
 
     @pytest.mark.asyncio
     async def test_a_failing_valkey_falls_back_to_the_process_count_instead_of_lifting_the_cap(self) -> None:
         broken = AsyncMock()
         broken.incr = AsyncMock(side_effect=ConnectionError("valkey down"))
         budget = DailyQueryBudget(1, broken)
-        assert await budget.try_spend(self.NOON) is None
-        assert await budget.try_spend(self.NOON) is not None
+        assert await budget.try_spend(now=self.NOON) is None
+        assert await budget.try_spend(now=self.NOON) is not None
 
     @pytest.mark.asyncio
     async def test_a_zero_limit_turns_the_cap_off(self) -> None:
         budget = DailyQueryBudget(0)
-        assert [await budget.try_spend(self.NOON) for _ in range(50)] == [None] * 50
+        assert [await budget.try_spend(now=self.NOON) for _ in range(50)] == [None] * 50
 
     def test_seconds_until_reset_counts_to_utc_midnight(self) -> None:
         assert seconds_until_reset(self.NOON) == 12 * 60 * 60
@@ -225,6 +265,16 @@ class TestConfig:
         else:
             monkeypatch.setenv("NLQ_DAILY_QUERY_LIMIT", raw)
         assert NLQConfig.from_env().daily_query_limit == expected
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"), [(None, DEFAULT_NLQ_USER_DAILY_QUERY_LIMIT), ("5", 5), ("0", 0), ("-1", DEFAULT_NLQ_USER_DAILY_QUERY_LIMIT)]
+    )
+    def test_user_daily_query_limit_from_env(self, monkeypatch: pytest.MonkeyPatch, raw: str | None, expected: int) -> None:
+        if raw is None:
+            monkeypatch.delenv("NLQ_USER_DAILY_QUERY_LIMIT", raising=False)
+        else:
+            monkeypatch.setenv("NLQ_USER_DAILY_QUERY_LIMIT", raw)
+        assert NLQConfig.from_env().user_daily_query_limit == expected
 
 
 class TestRateLimit:

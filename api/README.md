@@ -1148,9 +1148,11 @@ is not cached gets `401` with `{"error": "Log in to ask a new question"}`; strea
 same plain status before any event stream. Signed-in queries always run, and a signed-in answer that
 used only public catalog data (none of the collection tools) is written to the public cache for
 anonymous callers to read; an answer that read the caller's own collection never is. Every query that
-runs also takes one place in a global daily budget shared by all workers and replicas
-(`NLQ_DAILY_QUERY_LIMIT`, default 500 per UTC day); once it is spent, uncached queries get `429` with a
-`Retry-After` of the seconds until UTC midnight, while cached answers are still served. The rate limit
+runs takes one place in the caller's own daily allowance (`NLQ_USER_DAILY_QUERY_LIMIT`, default 50
+per UTC day) and one in a global daily budget shared by all workers and replicas
+(`NLQ_DAILY_QUERY_LIMIT`, default 500 per UTC day). The allowance is checked first, so one account
+cannot spend everyone's day. Once either is spent, uncached queries get `429` with a `Retry-After`
+of the seconds until UTC midnight, while cached answers are still served. The rate limit
 (`NLQ_RATE_LIMIT`) is per signed-in user, else per client address. Every `limit` (and `search`'s
 `offset`) the model passes to a tool is clamped to the bounds of the matching REST route.
 

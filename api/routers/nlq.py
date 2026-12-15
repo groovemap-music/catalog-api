@@ -49,7 +49,7 @@ _nlq_config: NLQConfig = NLQConfig()
 _engine: NLQEngine | None = None
 _valkey: Any = None
 _jwt_secret: str | None = None
-_budget: DailyQueryBudget = DailyQueryBudget(_nlq_config.daily_query_limit)
+_budget: DailyQueryBudget = DailyQueryBudget(_nlq_config.daily_query_limit, per_user_limit=_nlq_config.user_daily_query_limit)
 
 
 def configure(nlq_config: NLQConfig, engine: NLQEngine | None, valkey: Any = None, jwt_secret: str | None = None) -> None:
@@ -59,7 +59,7 @@ def configure(nlq_config: NLQConfig, engine: NLQEngine | None, valkey: Any = Non
     _engine = engine
     _valkey = valkey
     _jwt_secret = jwt_secret
-    _budget = DailyQueryBudget(nlq_config.daily_query_limit, valkey)
+    _budget = DailyQueryBudget(nlq_config.daily_query_limit, valkey, per_user_limit=nlq_config.user_daily_query_limit)
 
 
 def _query_rate_limit() -> str:
@@ -180,14 +180,20 @@ async def _refuse_uncached(user_id: str | None) -> JSONResponse | None:
     """The refusal for a query that would reach the model, or ``None`` when it may run.
 
     Running a query spends the operator's model budget, so it takes a signed-in caller (an anonymous
-    caller is answered from the public cache or not at all) and a place in the global daily budget.
+    caller is answered from the public cache or not at all), a place in that caller's own daily
+    allowance, and a place in the global daily budget.
     """
     if user_id is None:
         return _refuse(NLQ_UNAUTHENTICATED, "Log in to ask a new question", 401, headers={"WWW-Authenticate": "Bearer"})
-    retry_after = await _budget.try_spend()
-    if retry_after is not None:
-        return _refuse(NLQ_OVER_BUDGET, "The daily question budget is spent; try again tomorrow", 429, headers={"Retry-After": str(retry_after)})
-    return None
+    refusal = await _budget.try_spend(user_id)
+    if refusal is None:
+        return None
+    message = (
+        "You have asked today's allowance of new questions; try again tomorrow"
+        if refusal.scope == "user"
+        else "The daily question budget is spent; try again tomorrow"
+    )
+    return _refuse(NLQ_OVER_BUDGET, message, 429, headers={"Retry-After": str(refusal.retry_after)})
 
 
 @router.post("/api/nlq/query")
@@ -196,7 +202,8 @@ async def nlq_query(request: Request, body: NLQQueryRequest) -> Any:
     """Run a natural language query against the knowledge graph.
 
     Anyone may read an answer from the public cache. A query that is not cached reaches the model, so
-    it needs a signed-in caller and a place in the global daily budget (``NLQ_DAILY_QUERY_LIMIT``).
+    it needs a signed-in caller, a place in that user's daily allowance (``NLQ_USER_DAILY_QUERY_LIMIT``)
+    and a place in the global daily budget (``NLQ_DAILY_QUERY_LIMIT``).
     The rate limit is per signed-in user, else per address.
 
     Every path through this endpoint reports its outcome from inside one `api.nlq` span.
@@ -236,7 +243,7 @@ async def nlq_query(request: Request, body: NLQQueryRequest) -> Any:
             logger.debug("⚠️ NLQ cache read failed", key=cache_k)
 
     # Only a query the cache cannot answer reaches the model, so only that one needs a
-    # signed-in caller and a place in the daily budget. Checked here, before either
+    # signed-in caller and a place in the daily budgets. Checked here, before either
     # response mode, so a streaming client gets the refusal as a plain HTTP status.
     if cached_data is None:
         refusal = await _refuse_uncached(user_id)
