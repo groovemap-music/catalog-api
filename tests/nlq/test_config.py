@@ -13,7 +13,7 @@ class TestNLQConfig:
         config = NLQConfig()
         assert config.enabled is False
         assert config.api_key is None
-        assert config.model == "claude-sonnet-4-20250514"
+        assert config.model == "claude-sonnet-5-5"
         assert config.max_iterations == 5
         assert config.max_query_length == 500
         assert config.cache_ttl == 3600
@@ -23,13 +23,13 @@ class TestNLQConfig:
         env = {
             "NLQ_ENABLED": "true",
             "NLQ_API_KEY": "sk-ant-test-key",
-            "NLQ_MODEL": "claude-haiku-4-5-20251001",
+            "NLQ_MODEL": "claude-haiku-5-5",
         }
         with patch.dict(os.environ, env):
             config = NLQConfig.from_env()
         assert config.enabled is True
         assert config.api_key == "sk-ant-test-key"
-        assert config.model == "claude-haiku-4-5-20251001"
+        assert config.model == "claude-haiku-5-5"
 
     def test_from_env_disabled_by_default(self) -> None:
         with patch.dict(os.environ, {}, clear=False):

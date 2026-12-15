@@ -36,7 +36,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from psycopg.rows import dict_row
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 
@@ -46,6 +46,7 @@ import api.dependencies as _dependencies
 import api.explore_discovery as _explore_discovery
 import api.genre_tree_store as _genre_tree_store
 import api.identity as _identity
+import api.log_serializer as _log_serializer
 import api.routers.activity as _activity_router
 import api.routers.admin as _admin_router
 import api.routers.app_tokens as _app_tokens_router
@@ -85,6 +86,7 @@ from api.notifications import LogNotificationChannel, ResendNotificationChannel
 from api.queries.rarity_queries import run_rarity_membership_refresh
 from api.queries.search_queries import ALL_TYPES, background_searches, execute_search, search_pool_floor
 from api.reattach_trigger import run_trigger_loop
+from api.request_size import RequestSizeLimitMiddleware
 from api.services.discogs import (
     DISCOGS_AUTHORIZE_URL,
     VALKEY_OAUTH_STATE_TTL,
@@ -136,8 +138,8 @@ _security = HTTPBearer()
 class OAuthVerifyRequest(BaseModel):
     """Request body for completing Discogs OAuth verification."""
 
-    state: str  # The state token (maps to valkey key for request token)
-    oauth_verifier: str  # Verification code from Discogs
+    state: str = Field(max_length=512)  # The state token (maps to valkey key for request token)
+    oauth_verifier: str = Field(max_length=256)  # Verification code from Discogs
 
 
 API_PORT = 8004
@@ -397,6 +399,11 @@ async def _start_service(_app: FastAPI) -> _LifecycleResources:
     if neo4j is not None:
         _neo4j = neo4j
     anthropic_client = _configure_routers(config, pool, valkey, _neo4j)
+    if anthropic_client is not None:
+        from api.nlq.config import NLQConfig  # noqa: PLC0415
+        from api.nlq.model_check import ensure_model_served  # noqa: PLC0415
+
+        await ensure_model_served(anthropic_client, NLQConfig.from_env().model)
     logger.info("✅ API service ready", port=API_PORT)
 
     await _activity.ensure_startup_partitions()
@@ -409,6 +416,7 @@ async def _start_service(_app: FastAPI) -> _LifecycleResources:
     _start_import_cache_watch(_app, config, pool, valkey, neo4j)
     _start_explore_hubs(_app, config, valkey, _neo4j)
     _start_genre_tree_refresh(_app, config, valkey, _neo4j)
+    _start_erasure_retry(_app, config)
     return _LifecycleResources(health_server=health_server, anthropic_client=anthropic_client)
 
 
@@ -468,6 +476,16 @@ def _start_genre_tree_refresh(_app: FastAPI, config: ApiConfig, valkey: Any, neo
     logger.info("🌳 Genre tree refresh started", interval=config.genre_tree_refresh_interval, max_age=config.genre_tree_max_age)
 
 
+def _start_erasure_retry(_app: FastAPI, config: ApiConfig) -> None:
+    """Start the loop that finishes erasures whose Neo4j or Valkey step failed (api/routers/activity.py).
+
+    Always on: an erasure the account holder has asked for, and can no longer ask for again,
+    is not something an operator should have to remember to enable.
+    """
+    _app.state.erasure_retry_task = asyncio.create_task(_activity_router.run_erasure_retry_loop(config.erasure_retry_interval))
+    logger.info("🧹 Erasure retry loop started", interval=config.erasure_retry_interval)
+
+
 def _start_ledger_refresh(_app: FastAPI, config: ApiConfig, pool: Any) -> None:
     """Start the identity ledger's change-detection poll when it is enabled (api/ledger_refresh.py)."""
     _app.state.ledger_refresh_task = None
@@ -519,6 +537,9 @@ async def _stop_service(_app: FastAPI, resources: _LifecycleResources) -> None:
     genre_tree_task = getattr(_app.state, "genre_tree_task", None)
     if isinstance(genre_tree_task, asyncio.Task):
         await _cancel_tasks([genre_tree_task])
+    erasure_retry_task = getattr(_app.state, "erasure_retry_task", None)
+    if isinstance(erasure_retry_task, asyncio.Task):
+        await _cancel_tasks([erasure_retry_task])
     if _neo4j:
         await _neo4j.close()
     if _pool:
@@ -587,6 +608,8 @@ def _create_application() -> FastAPI:
     application.state.limiter = limiter
     application.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)  # type: ignore[arg-type]
     install_neo4j_timeout_handler(application)
+    # Added first so CORS wraps it and a browser can read the refusal.
+    application.add_middleware(RequestSizeLimitMiddleware)
     application.add_middleware(
         CORSMiddleware,
         allow_origins=_cors_origins or ["http://localhost:3000", "http://localhost:8003"],
@@ -941,6 +964,7 @@ def configure_telemetry() -> None:
 
 def main() -> None:  # pragma: no cover
     """Entry point for the API service."""
+    _log_serializer.install()
     setup_logging("api", log_file=Path("/logs/api.log"))
     configure_telemetry()
     print(STARTUP_BANNER)

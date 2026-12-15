@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 import structlog
 from common.media import family_ids as _media_family_ids
 
+from api.nlq.config import NLQ_MAX_OUTPUT_TOKENS
 from api.nlq.tools import get_action_tool_schemas, get_authenticated_tool_schemas, get_public_tool_schemas
 
 
@@ -166,7 +167,7 @@ class NLQEngine:
                 system=system_prompt,
                 messages=messages,
                 tools=tools,
-                max_tokens=1024,
+                max_tokens=NLQ_MAX_OUTPUT_TOKENS,
             )
 
             if response.stop_reason == "end_turn":

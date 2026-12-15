@@ -26,7 +26,14 @@
     "admin_identity_ledger_work": {"method": "GET", "path": "/api/admin/identity/ledger/works/{work_id}", "query": ["as_of", "edition_limit"], "dated_from": ["groovemap", "musicbrainz_fullexport"], "response_fields": ["as_of", "edition_count", "editions", "refreshed_at", "truncated", "work"], "response_fields_nullable": ["refreshed_at"]},
     "admin_identity_ledger_works": {"method": "GET", "path": "/api/admin/identity/ledger/works", "query": ["event", "page", "page_size", "since", "until"], "events": ["linked_at_ingest", "reattached", "promoted", "reverted", "evidence_attached", "alias_closed", "link_added", "link_changed", "link_removed"], "response_fields": ["page", "page_size", "refreshed_at", "total", "works"]},
     "admin_identity_project": {"method": "POST", "path": "/api/admin/identity/project"},
-    "admin_login": {"method": "POST", "path": "/api/admin/auth/login"},
+    "admin_login": {
+      "method": "POST",
+      "path": "/api/admin/auth/login",
+      "request_body": {"required": ["email", "password"], "properties": {"totp_code": {"pattern": "^\\d{6}$", "type": "string"}}},
+      "response_fields": ["access_token", "expires_in", "token_type"],
+      "error_fields": ["detail", "requires_2fa"],
+      "error_field_semantics": {"requires_2fa": "true on a 401 when the admin has TOTP 2FA enabled and no totp_code was sent; resend the credentials with totp_code. Absent on other errors"}
+    },
     "admin_logout": {"method": "POST", "path": "/api/admin/auth/logout"},
     "admin_session": {"method": "GET", "path": "/api/admin/auth/session"},
     "admin_storage": {"method": "GET", "path": "/api/admin/storage"},

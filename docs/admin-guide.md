@@ -48,6 +48,14 @@ All administrative endpoints except login require an administrator bearer token.
 | `GET` | `/api/admin/users/sync-activity` | Recent user synchronization activity |
 | `GET` | `/api/admin/storage` | Catalog storage summaries |
 
+An administrator with TOTP 2FA enabled (set up through `/api/auth/2fa/setup` and
+`/api/auth/2fa/confirm`) must send the current six-digit code as `totp_code` in the login body
+alongside `email` and `password`. Without it, login answers `401` with
+`{"detail": "Two-factor code required", "requires_2fa": true}` and issues no token. A wrong code
+answers `401` and counts toward the same lockout as `/api/auth/2fa/verify`: five failures on
+either route lock the account's 2FA for 15 minutes (`429`), and a successful 2FA login on either
+route clears the counter.
+
 Authentication failures do not log email addresses or secrets. Administrative mutations append
 an audit entry with the actor, action, target, and non-secret details.
 
@@ -99,6 +107,21 @@ The route accepts `provider=discogs|musicbrainz` and `limit=1..200` (default 20)
 returns the current `UnmappedMediaResponse`: tagged-release count, releases with unmapped names, a bounded rate, and
 the top unmapped format or description names. It reads provider-owned loaded data; it does not
 alter either producer's taxonomy or source records.
+
+## Account erasure
+
+| Method | Path | Responsibility |
+| --- | --- | --- |
+| `POST` | `/api/admin/erasures/retry` | Run the Neo4j and Valkey steps that incomplete erasures still owe, now |
+
+An erasure whose graph or cache step failed stays open: its `activity.erasures` row keeps
+`completed_at` NULL and records the owed steps in `notes`. The service retries them every
+`ERASURE_RETRY_INTERVAL` seconds on its own. This route runs one pass straight away, for when you
+have just brought Neo4j or Valkey back, and answers `200` with
+`{"retried": n, "completed": n, "erasures": [{"erasure_id", "completed", "incomplete", "attempts"}]}`.
+The response names erasures, never accounts. Each call is written to the admin audit log as
+`erasure.retry`. See
+[Partial cross-store failure](identity-and-activity.md#partial-cross-store-failure).
 
 ## Native identity projection
 

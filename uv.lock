@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = "==3.14.*"
 
 [options]
@@ -660,7 +660,6 @@ dependencies = [
     { name = "groovemap-runtime", extra = ["neo4j", "otel", "otel-http", "postgres", "rabbitmq"] },
     { name = "httpx" },
     { name = "neo4j-rust-ext" },
-    { name = "orjson" },
     { name = "psycopg", extra = ["binary"] },
     { name = "pydantic" },
     { name = "pyotp" },
@@ -704,7 +703,6 @@ requires-dist = [
     { name = "groovemap-runtime", extras = ["neo4j", "otel", "otel-http", "postgres", "rabbitmq"], git = "https://github.com/groovemap-music/python-libraries.git?rev=c440b6f8c23850ab20eb2851d4603cb63a58ce91" },
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "neo4j-rust-ext", specifier = ">=6.3.0.0" },
-    { name = "orjson", specifier = ">=3.12.0" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.3.5" },
     { name = "pydantic", specifier = ">=2.13.5" },
     { name = "pyotp", specifier = ">=2.10.0" },

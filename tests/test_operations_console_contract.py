@@ -11,6 +11,7 @@ import pytest
 
 from api.api import app
 from api.identity_ledger import EVENT_TYPES, KINDS, LINK_DATED_FROM, LedgerRows, build_work
+from api.models import AdminLoginResponse
 from api.queries.identity_ledger_queries import get_ledger_density, get_ledger_works
 from tests.fake_postgres import FakePool
 
@@ -79,6 +80,21 @@ def test_extraction_trigger_declares_validated_source_body() -> None:
 
     binding = _load_binding()
     assert operation["request_body"]["properties"]["source"]["enum"] == binding.ADMIN_EXTRACTION_TRIGGER_SOURCES
+
+
+def test_admin_login_declares_the_totp_code_field() -> None:
+    """The console must learn that a TOTP-enabled admin sends `totp_code`, and that the contract matches the mounted schema."""
+    operation = json.loads(CONTRACT.read_text())["operations"]["admin_login"]
+    schemas = app.openapi()["components"]["schemas"]
+
+    body = schemas["AdminLoginRequest"]
+    assert body["required"] == operation["request_body"]["required"]
+    assert set(body["properties"]) == {*operation["request_body"]["required"], *operation["request_body"]["properties"]}
+    mounted_code = next(branch for branch in body["properties"]["totp_code"]["anyOf"] if branch["type"] == "string")
+    assert mounted_code["pattern"] == operation["request_body"]["properties"]["totp_code"]["pattern"]
+    # The route returns a JSONResponse, so its success body is AdminLoginResponse but is not in the OpenAPI schemas.
+    assert set(operation["response_fields"]) == set(AdminLoginResponse.model_fields)
+    assert "requires_2fa" in operation["error_fields"]
 
 
 def test_extraction_history_declares_nullable_source() -> None:

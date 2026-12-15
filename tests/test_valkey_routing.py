@@ -32,6 +32,7 @@ NEVER_CACHE = [
     "snapshot:tok",
     "snapshot:usercount:u",
     "discogs:oauth:state:s",
+    "nlq-budget:2026-12-14",
 ]
 
 

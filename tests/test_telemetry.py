@@ -407,7 +407,7 @@ class TestNlqRequests:
     def test_every_nlq_outcome_is_a_distinct_constant(self) -> None:
         outcomes = [value for name, value in vars(telemetry).items() if name.startswith("NLQ_")]
 
-        assert sorted(outcomes) == ["cached", "error", "invalid", "success", "unavailable"]
+        assert sorted(outcomes) == ["cached", "error", "invalid", "over_budget", "success", "unauthenticated", "unavailable"]
 
 
 class TestIdentityLedgerRefreshes:

@@ -337,6 +337,8 @@ caller, across every store, in this order:
    - Insert one `activity.erasures` row carrying the three counts (`events_deleted`,
      `impressions_deleted`, `idempotency_keys_deleted`) and `model_versions_before = []` until
      a model registry exists — deleting rows does not retrain a model already trained on them.
+     The row is written with `completed_at` NULL and `notes` naming the Neo4j and Valkey steps
+     as still owed; it is completed only once those steps clear (see below).
    - Delete `catalog_item_moves` (the native-id merge's ledger of the user's re-pointed copies
      and artifacts), `observations`, `collection_snapshots`, `owned_copies`,
      `user_collections`, `user_wantlists`, `sync_history`, `app_tokens`, and OAuth tokens, in
@@ -348,7 +350,8 @@ caller, across every store, in this order:
 2. **Neo4j**: `DETACH DELETE` the user's node.
 3. **Valkey**: `RecommendCache.invalidate_user`, plus the snapshot user-count key and any sync
    lock/cooldown keys, then a verification scan for surviving per-user recommendation keys — an
-   erasure is not a request path, so a survivor is reported, not silently retried.
+   erasure is not a request path, so a survivor is reported and the step is owed and retried
+   (below), never passed over in silence.
 4. **Revoke the caller's own token.**
 
 Consent revocation is not a prerequisite; erasure implies it. `account.erasure_requested` is
@@ -357,9 +360,11 @@ keyed on its `erasure_id` rather than on the account, and
 is then itself deleted along with every other event for the subject — the durable record of the
 erasure is the `activity.erasures` row, which survives.
 
-**Partial cross-store failure.** The relational transaction commits first; a failure in Neo4j or
-Valkey after that point cannot be rolled back, so each of those two steps is verified
-independently and reported rather than hidden. The response is `202`:
+### Partial cross-store failure
+
+The relational transaction commits first; a failure in Neo4j or Valkey after that point cannot
+be rolled back, so each of those two steps is verified independently and reported rather than
+hidden. The response is `202`:
 
 ```json
 {
@@ -375,6 +380,36 @@ did not complete cleanly (e.g. `"Neo4j deletion failed: ServiceUnavailable"`, or
 deletion incomplete: 2 recommendation key(s) survived"`) — empty when every step succeeded. The
 PostgreSQL half is never reported as incomplete: if it failed, the transaction rolled back and
 the whole request raised instead of returning `202`.
+
+An erasure with a non-empty `incomplete` is **not complete, and the service finishes it**. The
+caller cannot ask again (their token is revoked and the soft-erase removed their login), so the
+follow-up cannot be theirs:
+
+- The `activity.erasures` row keeps `completed_at` NULL, and `notes` records what is owed:
+
+  ```json
+  {"user_id": "...", "pending": ["neo4j"], "incomplete": ["Neo4j deletion failed: ServiceUnavailable"], "attempts": 1}
+  ```
+
+  When every step clears, `completed_at` is set and `notes` becomes
+  `{"pending": [], "incomplete": [], "attempts": n}`. A clean erasure completes on its first
+  attempt the same way.
+- A background loop, always on, retries the owed steps every `ERASURE_RETRY_INTERVAL` seconds
+  (default `300`). It runs only the steps still owed: both are safe to run again, since
+  `DETACH DELETE` of a node that is gone matches nothing and deleting a key that is gone deletes
+  nothing. Each row is locked (`FOR UPDATE SKIP LOCKED`) for its attempt, so replicas running the
+  loop at once never take the same erasure, and a pass takes at most 50 rows.
+- An operator can run a pass straight away with `POST /api/admin/erasures/retry` (admin JWT),
+  for example after bringing Neo4j back. See the [admin guide](admin-guide.md#account-erasure).
+- The account id sits in `notes` **only while a step is owed**. The retry needs it to reach the
+  graph node and the cache keys, and nothing else names it once the subject link is gone. It
+  sits beside the pseudonym only while another store still holds the account's data, and it is
+  removed when the last step clears. An erasure still owed after 12 attempts (about an hour at
+  the default interval) is logged at error level with `alert="erasure_incomplete"` and its
+  erasure id. A store failing that long needs an operator, and the log never names the account.
+- If the process stops between the relational commit and recording the outcome, the row still
+  carries the insert's notes (both steps owed), so the retry runs both again. It does not trust a
+  completion that was never recorded.
 
 ## Export
 

@@ -1051,7 +1051,7 @@ class TestGenerateAiPromptEndpoint:
             patch.object(ea, "_discogs_data_root", tmp_path),
             patch.object(ea, "_musicbrainz_data_root", None),
             patch.object(ea, "_anthropic_client", mock_client),
-            patch.object(ea, "_anthropic_model", "claude-sonnet-4-20250514"),
+            patch.object(ea, "_anthropic_model", "claude-sonnet-5-5"),
         ):
             resp = test_client.post(
                 "/api/admin/extraction-analysis/20260101/generate-ai-prompt",
@@ -1065,7 +1065,8 @@ class TestGenerateAiPromptEndpoint:
         assert "Root Cause Analysis" in data["prompt"]
         mock_client.messages.create.assert_called_once()
         call_kwargs = mock_client.messages.create.call_args[1]
-        assert call_kwargs["model"] == "claude-sonnet-4-20250514"
+        assert call_kwargs["model"] == "claude-sonnet-5-5"
+        assert call_kwargs["max_tokens"] == 16000
         assert "year-out-of-range" in call_kwargs["messages"][0]["content"]
 
     def test_ai_prompt_includes_field_values_not_captured_placeholder(self, test_client: TestClient, tmp_path: Path) -> None:

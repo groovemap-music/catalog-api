@@ -21,6 +21,54 @@ from api.nlq.actions import Action, parse_action
 logger = structlog.get_logger(__name__)
 
 
+# ── Result-size bounds ────────────────────────────────────────────────────
+
+# Every model-supplied ``limit``/``offset`` is clamped to these bounds before it reaches a query.
+# The model writes tool input from the caller's question, so these values are caller-steerable, and
+# the NLQ engine calls the query layer in-process, bypassing the ``Query(ge=, le=)`` validation of the
+# matching HTTP route. Each ``limit`` ceiling mirrors that route: /api/search (100),
+# /api/autocomplete (50), /api/collaborators (100), /api/recommend/similar/artist (50),
+# /api/collection/gaps (200) and /api/taste/blindspots (20). ``search`` reads
+# ``(limit + offset) * 2`` rows per table, so its offset is bounded too.
+_LIMIT_BOUNDS: dict[str, tuple[int, int]] = {
+    # tool name: (default, maximum); the minimum is always 1
+    "search": (10, 100),
+    "autocomplete": (10, 50),
+    "get_collaborators": (20, 100),
+    "get_similar_artists": (20, 50),
+    "get_collection_gaps": (50, 200),
+    "get_taste_blindspots": (5, 20),
+}
+MAX_SEARCH_OFFSET = 1000
+
+
+def bounded_int(value: Any, default: int, *, minimum: int, maximum: int) -> int:
+    """``value`` as an int clamped to ``[minimum, maximum]``; ``default`` when it is missing or not a number.
+
+    A bool is not a number here (``True`` would otherwise read as 1), and a numeric string such as
+    ``"20"`` is accepted because the model sometimes quotes integers.
+    """
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        number = int(value)
+    except TypeError, ValueError, OverflowError:
+        return default
+    return max(minimum, min(number, maximum))
+
+
+def tool_limit(tool_name: str, params: dict[str, Any]) -> int:
+    """The clamped ``limit`` for ``tool_name`` from the model's tool input."""
+    default, maximum = _LIMIT_BOUNDS[tool_name]
+    return bounded_int(params.get("limit"), default, minimum=1, maximum=maximum)
+
+
+def _limit_schema(tool_name: str, noun: str) -> dict[str, Any]:
+    """The ``limit`` property of a tool schema, carrying the same bounds the runner enforces."""
+    default, maximum = _LIMIT_BOUNDS[tool_name]
+    return {"type": "integer", "minimum": 1, "maximum": maximum, "description": f"Max {noun} to return (default: {default}, at most {maximum})"}
+
+
 # ── Tool Schemas ──────────────────────────────────────────────────────────
 
 
@@ -46,8 +94,13 @@ def get_public_tool_schemas() -> list[dict[str, Any]]:
                     },
                     "year_min": {"type": "integer", "description": "Minimum year filter"},
                     "year_max": {"type": "integer", "description": "Maximum year filter"},
-                    "limit": {"type": "integer", "description": "Max results to return (default: 10)"},
-                    "offset": {"type": "integer", "description": "Pagination offset (default: 0)"},
+                    "limit": _limit_schema("search", "results"),
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": MAX_SEARCH_OFFSET,
+                        "description": f"Pagination offset (default: 0, at most {MAX_SEARCH_OFFSET})",
+                    },
                 },
                 "required": ["q"],
             },
@@ -64,7 +117,7 @@ def get_public_tool_schemas() -> list[dict[str, Any]]:
                         "description": "Entity type to autocomplete",
                     },
                     "query": {"type": "string", "description": "Prefix text to match"},
-                    "limit": {"type": "integer", "description": "Max suggestions (default: 10)"},
+                    "limit": _limit_schema("autocomplete", "suggestions"),
                 },
                 "required": ["type", "query"],
             },
@@ -128,7 +181,7 @@ def get_public_tool_schemas() -> list[dict[str, Any]]:
                 "type": "object",
                 "properties": {
                     "artist_id": {"type": "string", "description": "The artist ID to find collaborators for"},
-                    "limit": {"type": "integer", "description": "Max collaborators to return (default: 20)"},
+                    "limit": _limit_schema("get_collaborators", "collaborators"),
                 },
                 "required": ["artist_id"],
             },
@@ -140,7 +193,7 @@ def get_public_tool_schemas() -> list[dict[str, Any]]:
                 "type": "object",
                 "properties": {
                     "artist_id": {"type": "string", "description": "The artist ID to find similar artists for"},
-                    "limit": {"type": "integer", "description": "Max similar artists to return (default: 20)"},
+                    "limit": _limit_schema("get_similar_artists", "similar artists"),
                 },
                 "required": ["artist_id"],
             },
@@ -389,7 +442,7 @@ def get_authenticated_tool_schemas() -> list[dict[str, Any]]:
                         "description": "Whether to find gaps for a label or artist",
                     },
                     "entity_id": {"type": "string", "description": "The label or artist ID"},
-                    "limit": {"type": "integer", "description": "Max results (default: 50)"},
+                    "limit": _limit_schema("get_collection_gaps", "gaps"),
                     "media": {
                         "type": "array",
                         "items": {"type": "string"},
@@ -419,7 +472,7 @@ def get_authenticated_tool_schemas() -> list[dict[str, Any]]:
             "input_schema": {
                 "type": "object",
                 "properties": {
-                    "limit": {"type": "integer", "description": "Max blind spots to return (default: 5)"},
+                    "limit": _limit_schema("get_taste_blindspots", "blind spots"),
                 },
             },
         },
@@ -638,8 +691,8 @@ class NLQToolRunner:
             genres=params.get("genres", []),
             year_min=params.get("year_min"),
             year_max=params.get("year_max"),
-            limit=params.get("limit", 10),
-            offset=params.get("offset", 0),
+            limit=tool_limit("search", params),
+            offset=bounded_int(params.get("offset"), 0, minimum=0, maximum=MAX_SEARCH_OFFSET),
             search_fn=search_queries.execute_search,
         )
 
@@ -648,7 +701,7 @@ class NLQToolRunner:
 
         entity_type = params.get("type", "artist")
         query = params.get("query", "")
-        limit = params.get("limit", 10)
+        limit = tool_limit("autocomplete", params)
         handler = neo4j_queries.AUTOCOMPLETE_DISPATCH.get(entity_type)
         if handler is None:
             return {"error": f"Unknown autocomplete type: {entity_type}"}
@@ -746,7 +799,7 @@ class NLQToolRunner:
         return await agent_tools.get_collaborators(
             driver=self._driver,
             artist_id=params.get("artist_id", ""),
-            limit=params.get("limit", 20),
+            limit=tool_limit("get_collaborators", params),
             collaborators_fn=collaborator_queries.get_collaborators,
         )
 
@@ -754,7 +807,7 @@ class NLQToolRunner:
         from api.queries.recommend_queries import compute_similar_artists, get_artist_profile, get_candidate_artists  # noqa: PLC0415
 
         artist_id = params.get("artist_id", "")
-        limit = params.get("limit", 20)
+        limit = tool_limit("get_similar_artists", params)
 
         target_profile, candidates = await asyncio.gather(
             get_artist_profile(self._driver, artist_id),
@@ -812,7 +865,7 @@ class NLQToolRunner:
 
         entity_type = params.get("entity_type", "label")
         entity_id = params.get("entity_id", "")
-        limit = params.get("limit", 50)
+        limit = tool_limit("get_collection_gaps", params)
 
         try:
             # No legacy `formats` alias here — the NLQ tool schema only ever
@@ -852,7 +905,7 @@ class NLQToolRunner:
     async def _handle_get_taste_blindspots(self, params: dict[str, Any], user_id: str | None) -> dict[str, Any]:
         from api.queries import taste_queries  # noqa: PLC0415
 
-        limit = params.get("limit", 5)
+        limit = tool_limit("get_taste_blindspots", params)
         spots = await taste_queries.get_blind_spots(self._driver, user_id, limit=limit)  # type: ignore[arg-type]
         return {"blind_spots": spots}
 
