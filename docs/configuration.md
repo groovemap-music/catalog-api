@@ -314,6 +314,33 @@ live traversal of the node's releases (17 s and 20.7 M db hits for Rock) when th
 series. Label trends have no stored series and always run live. The live traversal is the part the
 trends limit, the timeout and the concurrency gate exist for, and Valkey caches what it returns.
 
+## Request size limits
+
+A request too large for any route is refused before it is read into a model, for signed-in and
+anonymous callers alike. A value that is not a positive integer is ignored and the default stays.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MAX_REQUEST_BODY_BYTES` | `262144` (256 KiB) | Largest request body; a larger one, declared or chunked, is a `413` |
+| `MAX_RARITY_PAGE_BODY_BYTES` | `4194304` (4 MiB) | The same limit for the internal `rarity-scores/page` route, whose body carries catalog-wide counts |
+| `MAX_REQUEST_TARGET_BYTES` | `32768` (32 KiB) | Longest path plus query string; a longer one is a `414` |
+
+Within that, request body strings have their own bounds, and a value over one is a `422` naming the
+field:
+
+| Field | Longest |
+|---|---|
+| `email` (register, login, admin login, reset request) | 255 characters after trimming and lower-casing, the width of `users.email` |
+| `password`, `current_password`, `new_password` | 1024 characters |
+| Reset `token`, 2FA `challenge_token` | 4096 characters |
+| 2FA recovery `code` | 128 characters |
+| Observation `value` | 4096 characters (`kind` 100, `source` 32) |
+| NLQ `context.entity_id` / `context.entity_type` | 500 / 32 characters (`query` is `NLQ_MAX_QUERY_LENGTH`) |
+| App token `name`, `scopes` | 255 characters; 32 scopes of 64 characters |
+
+A password longer than 1024 characters that was set before this limit can no longer be used to sign
+in; the account owner sets a new one through the password reset.
+
 ## OpenTelemetry metrics and traces
 
 The API pushes metrics and spans over OTLP HTTP/protobuf and exposes no Prometheus scrape

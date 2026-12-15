@@ -43,6 +43,32 @@ def rate_limit(name: str) -> str:
     return raw
 
 
+# --- Request sizes ----------------------------------------------------------------------------------------------
+
+# Checked before routing, so they hold for every route, signed in or not. The largest ordinary body is a graph
+# snapshot of a few tens of kilobytes.
+DEFAULT_MAX_REQUEST_BODY_BYTES = 256 * 1024
+# The one larger body: the analytics service posts the catalog-wide quality-signal counts with every rarity page.
+DEFAULT_MAX_RARITY_PAGE_BODY_BYTES = 4 * 1024 * 1024
+# Path plus query string, percent-encoded as received.
+DEFAULT_MAX_REQUEST_TARGET_BYTES = 32 * 1024
+
+
+def max_request_body_bytes() -> int:
+    """Largest request body a route accepts."""
+    return _env_int("MAX_REQUEST_BODY_BYTES", DEFAULT_MAX_REQUEST_BODY_BYTES, minimum=1)
+
+
+def max_rarity_page_body_bytes() -> int:
+    """Largest body ``POST /api/internal/insights/rarity-scores/page`` accepts."""
+    return _env_int("MAX_RARITY_PAGE_BODY_BYTES", DEFAULT_MAX_RARITY_PAGE_BODY_BYTES, minimum=1)
+
+
+def max_request_target_bytes() -> int:
+    """Longest path plus query string a request may carry."""
+    return _env_int("MAX_REQUEST_TARGET_BYTES", DEFAULT_MAX_REQUEST_TARGET_BYTES, minimum=1)
+
+
 # --- Path search ---------------------------------------------------------------------------------------------
 
 DEFAULT_PATH_TIMEOUT_SECONDS = 10.0

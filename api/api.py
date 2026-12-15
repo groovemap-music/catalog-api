@@ -36,7 +36,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from psycopg.rows import dict_row
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 
@@ -86,6 +86,7 @@ from api.notifications import LogNotificationChannel, ResendNotificationChannel
 from api.queries.rarity_queries import run_rarity_membership_refresh
 from api.queries.search_queries import ALL_TYPES, background_searches, execute_search, search_pool_floor
 from api.reattach_trigger import run_trigger_loop
+from api.request_size import RequestSizeLimitMiddleware
 from api.services.discogs import (
     DISCOGS_AUTHORIZE_URL,
     VALKEY_OAUTH_STATE_TTL,
@@ -137,8 +138,8 @@ _security = HTTPBearer()
 class OAuthVerifyRequest(BaseModel):
     """Request body for completing Discogs OAuth verification."""
 
-    state: str  # The state token (maps to valkey key for request token)
-    oauth_verifier: str  # Verification code from Discogs
+    state: str = Field(max_length=512)  # The state token (maps to valkey key for request token)
+    oauth_verifier: str = Field(max_length=256)  # Verification code from Discogs
 
 
 API_PORT = 8004
@@ -607,6 +608,8 @@ def _create_application() -> FastAPI:
     application.state.limiter = limiter
     application.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)  # type: ignore[arg-type]
     install_neo4j_timeout_handler(application)
+    # Added first so CORS wraps it and a browser can read the refusal.
+    application.add_middleware(RequestSizeLimitMiddleware)
     application.add_middleware(
         CORSMiddleware,
         allow_origins=_cors_origins or ["http://localhost:3000", "http://localhost:8003"],
