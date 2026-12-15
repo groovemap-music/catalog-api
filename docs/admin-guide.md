@@ -108,6 +108,21 @@ returns the current `UnmappedMediaResponse`: tagged-release count, releases with
 the top unmapped format or description names. It reads provider-owned loaded data; it does not
 alter either producer's taxonomy or source records.
 
+## Account erasure
+
+| Method | Path | Responsibility |
+| --- | --- | --- |
+| `POST` | `/api/admin/erasures/retry` | Run the Neo4j and Valkey steps that incomplete erasures still owe, now |
+
+An erasure whose graph or cache step failed stays open: its `activity.erasures` row keeps
+`completed_at` NULL and records the owed steps in `notes`. The service retries them every
+`ERASURE_RETRY_INTERVAL` seconds on its own. This route runs one pass straight away, for when you
+have just brought Neo4j or Valkey back, and answers `200` with
+`{"retried": n, "completed": n, "erasures": [{"erasure_id", "completed", "incomplete", "attempts"}]}`.
+The response names erasures, never accounts. Each call is written to the admin audit log as
+`erasure.retry`. See
+[Partial cross-store failure](identity-and-activity.md#partial-cross-store-failure).
+
 ## Native identity projection
 
 | Method | Path | Responsibility |
