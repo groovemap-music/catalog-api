@@ -1051,7 +1051,7 @@ class TestGenerateAiPromptEndpoint:
             patch.object(ea, "_discogs_data_root", tmp_path),
             patch.object(ea, "_musicbrainz_data_root", None),
             patch.object(ea, "_anthropic_client", mock_client),
-            patch.object(ea, "_anthropic_model", "claude-sonnet-4-20250514"),
+            patch.object(ea, "_anthropic_model", "claude-sonnet-5-5"),
         ):
             resp = test_client.post(
                 "/api/admin/extraction-analysis/20260101/generate-ai-prompt",
@@ -1065,8 +1065,40 @@ class TestGenerateAiPromptEndpoint:
         assert "Root Cause Analysis" in data["prompt"]
         mock_client.messages.create.assert_called_once()
         call_kwargs = mock_client.messages.create.call_args[1]
-        assert call_kwargs["model"] == "claude-sonnet-4-20250514"
+        assert call_kwargs["model"] == "claude-sonnet-5-5"
+        assert call_kwargs["max_tokens"] == 16000
         assert "year-out-of-range" in call_kwargs["messages"][0]["content"]
+
+    @pytest.mark.parametrize(
+        ("stop_reason", "text", "reason"),
+        [("refusal", "", "refused"), ("max_tokens", "partial", "truncated"), ("end_turn", "  ", "empty")],
+    )
+    def test_unusable_reply_names_its_reason(self, test_client: TestClient, tmp_path: Path, stop_reason: str, text: str, reason: str) -> None:
+        """gm-catalog-api-fvii: refusal, truncation and empty replies are 502s with a named reason."""
+        import api.routers.extraction_analysis as ea
+
+        _make_flagged_version(tmp_path)
+        block = MagicMock()
+        block.text = text
+        response = MagicMock()
+        response.content = [block]
+        response.stop_reason = stop_reason
+        mock_client = AsyncMock()
+        mock_client.messages.create = AsyncMock(return_value=response)
+
+        with (
+            patch.object(ea, "_discogs_data_root", tmp_path),
+            patch.object(ea, "_musicbrainz_data_root", None),
+            patch.object(ea, "_anthropic_client", mock_client),
+        ):
+            resp = test_client.post(
+                "/api/admin/extraction-analysis/20260101/generate-ai-prompt",
+                json={"rules": [{"rule": "year-out-of-range", "entity_type": "artists"}]},
+                headers=_admin_auth_headers(),
+            )
+
+        assert resp.status_code == 502
+        assert resp.json()["detail"]["reason"] == reason
 
     def test_ai_prompt_includes_field_values_not_captured_placeholder(self, test_client: TestClient, tmp_path: Path) -> None:
         """Regression: the prompt sent to Claude must contain the actual violation

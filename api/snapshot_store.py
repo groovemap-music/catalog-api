@@ -1,11 +1,11 @@
 """Valkey-backed snapshot store with native TTL for graph state persistence."""
 
+import json
 import os
 import secrets
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-import orjson
 import valkey.asyncio as aiovalkey
 
 from api.valkey_keys import valkey_key
@@ -96,13 +96,18 @@ class SnapshotStore:
         token = secrets.token_urlsafe(12)
         now = datetime.now(UTC)
         expires_at = now + timedelta(seconds=self._ttl_seconds)
-        payload = orjson.dumps(
+        # Stdlib json, not orjson: the node contents are user-submitted, and orjson
+        # has unfixed out-of-bounds writes on lists (see the Justfile ``audit`` recipe).
+        # Compact UTF-8, so ``max_payload_bytes`` measures the same bytes as before.
+        payload = json.dumps(
             {
                 "nodes": nodes,
                 "center": center,
                 "created_at": now.isoformat(),
-            }
-        )
+            },
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
         if len(payload) > self._max_payload_bytes:
             raise SnapshotTooLargeError(f"Snapshot payload is {len(payload)} bytes, maximum is {self._max_payload_bytes}")
 
@@ -160,5 +165,5 @@ class SnapshotStore:
         raw = await self._valkey.get(self.snapshot_key(token))
         if raw is None:
             return None
-        result: dict[str, Any] = orjson.loads(raw)
+        result: dict[str, Any] = json.loads(raw)
         return result

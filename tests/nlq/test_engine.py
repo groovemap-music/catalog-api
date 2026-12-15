@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from api.nlq.config import NLQConfig
-from api.nlq.engine import NLQContext, NLQEngine, NLQResult
+from api.nlq.engine import _OFF_TOPIC_REDIRECT, NLQContext, NLQEngine, NLQResult
 from api.nlq.tools import NLQToolRunner
 
 
@@ -44,7 +44,7 @@ def _make_config(**overrides: Any) -> NLQConfig:
     defaults: dict[str, Any] = {
         "enabled": True,
         "api_key": "test-key",
-        "model": "claude-sonnet-4-20250514",
+        "model": "claude-sonnet-5-5",
         "max_iterations": 5,
         "max_query_length": 500,
         "cache_ttl": 3600,
@@ -450,3 +450,67 @@ class TestNLQEngineMediaFilteredGapRoundTrip:
         second_call_messages = client.messages.create.call_args_list[1].kwargs["messages"]
         tool_result_content = second_call_messages[-1]["content"][0]["content"]
         assert "betamax_definitely_not_real" in tool_result_content
+
+
+class TestNLQEngineStopReasons:
+    """gm-catalog-api-fvii: a refused or truncated reply is a named outcome, not an empty answer."""
+
+    @pytest.mark.asyncio
+    async def test_refusal_is_a_named_outcome(self) -> None:
+        client = _make_client()
+        resp = MagicMock()
+        resp.content = []
+        resp.stop_reason = "refusal"
+        client.messages.create.return_value = resp
+
+        engine = NLQEngine(config=_make_config(), client=client, tool_runner=_make_tool_runner())
+        result = await engine.run("anything", NLQContext())
+
+        assert result.outcome == "refused"
+        assert "declined" in result.summary
+        assert result.summary != _OFF_TOPIC_REDIRECT
+
+    @pytest.mark.asyncio
+    async def test_empty_max_tokens_reply_states_the_limit(self) -> None:
+        client = _make_client()
+        resp = MagicMock()
+        resp.content = []
+        resp.stop_reason = "max_tokens"
+        client.messages.create.return_value = resp
+
+        engine = NLQEngine(config=_make_config(), client=client, tool_runner=_make_tool_runner())
+        result = await engine.run("anything", NLQContext())
+
+        assert result.outcome == "truncated"
+        assert "length limit" in result.summary
+
+    @pytest.mark.asyncio
+    async def test_truncated_tool_call_is_not_executed(self) -> None:
+        client = _make_client()
+        runner = _make_tool_runner()
+        resp = _make_tool_use_response("search_artists", {"query": "Rad"})
+        resp.stop_reason = "max_tokens"
+        client.messages.create.return_value = resp
+
+        engine = NLQEngine(config=_make_config(), client=client, tool_runner=runner)
+        result = await engine.run("anything", NLQContext())
+
+        assert result.outcome == "truncated"
+        runner.execute.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_partial_text_is_kept_with_notice(self) -> None:
+        client = _make_client()
+        block = MagicMock()
+        block.type = "text"
+        block.text = "Partial answer"
+        resp = MagicMock()
+        resp.content = [block]
+        resp.stop_reason = "max_tokens"
+        client.messages.create.return_value = resp
+
+        engine = NLQEngine(config=_make_config(), client=client, tool_runner=_make_tool_runner())
+        result = await engine.run("q", NLQContext())
+
+        assert result.summary.startswith("Partial answer")
+        assert "length limit" in result.summary

@@ -163,9 +163,10 @@ async def test_revoked_token_does_not_unlock_authenticated_tools() -> None:
     finally:
         nlq_router.configure(original_config, engine=None, valkey=None, jwt_secret=None)
 
-    assert response.status_code == 200
-    ctx = engine.run.call_args[0][1]
-    assert ctx.user_id is None, "a revoked token must not unlock the authenticated collection tools"
+    # A revoked token resolves to no user, so the uncached query never reaches the engine at all,
+    # let alone with the authenticated collection tools.
+    assert response.status_code == 401
+    engine.run.assert_not_called()
 
 
 @pytest.mark.asyncio

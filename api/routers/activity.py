@@ -10,6 +10,7 @@ degraded behavioural record never costs a caller their response.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import secrets
@@ -25,11 +26,13 @@ from common.query_debug import execute_sql
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import JSONResponse, StreamingResponse
 from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
 
 import api.activity as activity
+from api.audit_log import record_audit_entry
 from api.auth import _hash_password, _verify_password, decrypt_totp_secret, get_totp_encryption_key, verify_totp_code
 from api.cache import RecommendCache
-from api.dependencies import UnifiedAuth, require_user, require_user_or_app_token
+from api.dependencies import UnifiedAuth, require_admin, require_user, require_user_or_app_token
 from api.models import ActivityOutcomeRequest, ConsentUpdateRequest, ErasureRequest
 from api.snapshot_store import SnapshotStore
 from api.valkey_keys import REVOKED_FALLBACK_TTL_SECONDS, valkey_key, valkey_pattern, with_legacy_keys, with_legacy_patterns
@@ -306,12 +309,39 @@ _DELETE_SUBJECT = "DELETE FROM activity.user_subjects WHERE user_id = %s::uuid"
 # `model_versions_before` is the honest part of the record: a model trained before an
 # erasure is not retrained by deleting rows. It is empty until a model registry exists to
 # name the versions, which is what ADR 0010 defers rather than answers.
+#
+# `completed_at` is left NULL here on purpose. The relational half commits with this row, but
+# the Neo4j and Valkey steps run after it, and an erasure is complete only when every store
+# has cleared. `notes` carries what is still owed (see `_pending_notes`), so a crash between
+# this commit and those steps leaves a row the retry finds, rather than one that claims done.
 _INSERT_ERASURE = """
 INSERT INTO activity.erasures (
     subject_id, requested_at, completed_at, events_deleted, impressions_deleted, idempotency_keys_deleted,
-    model_versions_before
-) VALUES (%s, %s, NOW(), %s, %s, %s, %s)
+    model_versions_before, notes
+) VALUES (%s, %s, NULL, %s, %s, %s, %s, %s)
 RETURNING id
+"""
+
+# The two ways an attempt at the cross-store steps ends. Both are guarded on `completed_at IS
+# NULL`, so a finished erasure is never reopened or rewritten: the request and a retry may
+# overlap on one row (both steps are idempotent, so the work itself is harmless twice), and
+# whichever records completion first is the record that stands.
+_COMPLETE_ERASURE = "UPDATE activity.erasures SET completed_at = NOW(), notes = %s WHERE id = %s::uuid AND completed_at IS NULL"
+_DEFER_ERASURE = "UPDATE activity.erasures SET notes = %s WHERE id = %s::uuid AND completed_at IS NULL"
+
+# The next erasure still owing a cross-store step. A row carries the account id in `notes` only
+# while it is owed, which is what the retry needs to reach the graph node and the cache keys.
+# SKIP LOCKED lets two processes run the retry at once without both taking the same row, and
+# the ids already tried in this pass are excluded, so one pass visits each row once.
+_SELECT_PENDING_ERASURE = """
+SELECT id, notes
+FROM activity.erasures
+WHERE completed_at IS NULL
+  AND notes ->> 'user_id' IS NOT NULL
+  AND NOT (id = ANY(%s::uuid[]))
+ORDER BY requested_at, id
+LIMIT 1
+FOR UPDATE SKIP LOCKED
 """
 
 # Every table keyed to the user, in dependency order: observations reference owned copies,
@@ -517,7 +547,19 @@ async def _erase_postgres(user_id: str, subject_id: UUID, requested_at: datetime
         # the account even if a row survived somewhere this procedure does not reach.
         await execute_sql(cur, _DELETE_SUBJECT, (user_id,))
 
-        await execute_sql(cur, _INSERT_ERASURE, (subject_id, requested_at, events_deleted, impressions_deleted, keys_deleted, []))
+        await execute_sql(
+            cur,
+            _INSERT_ERASURE,
+            (
+                subject_id,
+                requested_at,
+                events_deleted,
+                impressions_deleted,
+                keys_deleted,
+                [],
+                Jsonb(_pending_notes(user_id, _CROSS_STORE_STEPS, [], 0)),
+            ),
+        )
         record = await cur.fetchone()
 
         for statement in _USER_OWNED_DELETES:
@@ -641,6 +683,171 @@ async def _revoke_caller_token(current_user: dict[str, Any]) -> None:
         await valkey.setex(valkey_key(f"revoked:jti:{jti}"), ttl, "1")
 
 
+# ---------------------------------------------------------------------------
+# The cross-store steps, and the retry that finishes them
+# ---------------------------------------------------------------------------
+
+# The steps that run after the relational transaction has committed, and so the only ones a
+# failure can leave owed. Each is safe to run again: DETACH DELETE of a node that is already
+# gone matches nothing, and deleting a key that is already gone deletes nothing.
+ERASURE_STEP_NEO4J = "neo4j"
+ERASURE_STEP_VALKEY = "valkey"
+_CROSS_STORE_STEPS: tuple[str, ...] = (ERASURE_STEP_NEO4J, ERASURE_STEP_VALKEY)
+
+# How many owed erasures one retry pass takes on. A pass runs them one after another, and an
+# unreachable store can hold each attempt for its connection timeout, so the bound keeps a
+# pass short; whatever it leaves is the next pass's.
+ERASURE_RETRY_BATCH = 50
+
+# The attempt from which a still-incomplete erasure is logged as an alert rather than a warning:
+# about an hour at the default interval. A store that has been failing that long will not come
+# back on its own, and until it does the account id stays beside the pseudonym in `notes`.
+ERASURE_RETRY_ALERT_ATTEMPTS = 12
+
+
+def _pending_notes(user_id: str, pending: list[str] | tuple[str, ...], incomplete: list[str], attempts: int) -> dict[str, Any]:
+    """The ``notes`` an erasure row carries while a cross-store step is still owed.
+
+    ``user_id`` is here because the retry cannot reach the graph node or the cache keys
+    without it, and nothing else names it once the relational half has deleted the subject
+    link. It sits beside the pseudonym only while another store still holds the account's
+    data, and :func:`_completed_notes` drops it the moment the last step clears.
+    """
+    return {"user_id": user_id, "pending": list(pending), "incomplete": list(incomplete), "attempts": attempts}
+
+
+def _completed_notes(attempts: int) -> dict[str, Any]:
+    """The ``notes`` of a finished erasure: nothing owed, no account id, and how many attempts it took."""
+    return {"pending": [], "incomplete": [], "attempts": attempts}
+
+
+async def _run_cross_store_steps(user_id: str, steps: list[str] | tuple[str, ...]) -> dict[str, str]:
+    """Run each named step in the decided order; return the failure of each step that did not clear."""
+    runners = {ERASURE_STEP_NEO4J: _erase_neo4j, ERASURE_STEP_VALKEY: _erase_valkey}
+    failures: dict[str, str] = {}
+    for step in _CROSS_STORE_STEPS:
+        if step not in steps:
+            continue
+        failure = await runners[step](user_id)
+        if failure is not None:
+            failures[step] = failure
+    return failures
+
+
+def _attempt_outcome(user_id: str, failures: dict[str, str], attempts: int) -> tuple[str, Jsonb]:
+    """The statement and ``notes`` that record one attempt: completion, or what is still owed."""
+    if not failures:
+        return _COMPLETE_ERASURE, Jsonb(_completed_notes(attempts))
+    return _DEFER_ERASURE, Jsonb(_pending_notes(user_id, list(failures), list(failures.values()), attempts))
+
+
+async def _record_first_attempt(erasure_id: str, user_id: str, failures: dict[str, str]) -> None:
+    """Record how the request's own attempt at the cross-store steps ended.
+
+    Never raises into the response: the relational half has committed and the caller is owed
+    its report. If this write is lost, the row still carries the notes the insert wrote — every
+    step owed — so the retry runs both steps again, which is safe, rather than trusting a
+    completion nobody recorded.
+    """
+    statement, notes = _attempt_outcome(user_id, failures, 1)
+    try:
+        pool = _require_pool()
+        async with pool.connection() as conn, conn.cursor() as cur:
+            await execute_sql(cur, statement, (notes, erasure_id))
+    except Exception as exc:
+        logger.error("❌ Erasure: could not record the cross-store outcome; the retry will run every step again", error_type=type(exc).__name__)
+
+
+async def _retry_one_erasure(tried: list[str]) -> dict[str, Any] | None:
+    """Take the next owed erasure not in *tried*, run its owed steps, and record the result.
+
+    The row stays locked for the attempt, so a second process running the retry skips it
+    rather than taking it too. Returns None when no owed erasure is left to take.
+    """
+    pool = _require_pool()
+    async with pool.connection() as conn, conn.transaction(), conn.cursor(row_factory=dict_row) as cur:
+        await execute_sql(cur, _SELECT_PENDING_ERASURE, (tried,))
+        row = await cur.fetchone()
+        if row is None:
+            return None
+        erasure_id = str(row["id"])
+        tried.append(erasure_id)
+        notes: dict[str, Any] = row["notes"] or {}
+        user_id = str(notes["user_id"])
+        owed = [step for step in notes.get("pending") or () if step in _CROSS_STORE_STEPS] or list(_CROSS_STORE_STEPS)
+        attempts = int(notes.get("attempts") or 0) + 1
+
+        failures = await _run_cross_store_steps(user_id, owed)
+        statement, recorded = _attempt_outcome(user_id, failures, attempts)
+        await execute_sql(cur, statement, (recorded, erasure_id))
+
+    if failures and attempts >= ERASURE_RETRY_ALERT_ATTEMPTS:
+        logger.error(
+            "❌ Erasure retry: still incomplete after repeated attempts; a store needs an operator",
+            erasure_id=erasure_id,
+            attempts=attempts,
+            pending=list(failures),
+            alert="erasure_incomplete",
+        )
+    elif failures:
+        logger.warning("⚠️ Erasure retry: still incomplete", erasure_id=erasure_id, attempts=attempts, pending=list(failures))
+    else:
+        logger.info("🧹 Erasure retry: complete", erasure_id=erasure_id, attempts=attempts)
+    return {"erasure_id": erasure_id, "completed": not failures, "incomplete": list(failures.values()), "attempts": attempts}
+
+
+async def retry_pending_erasures(limit: int = ERASURE_RETRY_BATCH) -> list[dict[str, Any]]:
+    """Run the owed cross-store steps of up to *limit* incomplete erasures, each once.
+
+    An erasure whose Neo4j or Valkey step failed is not complete, and the account holder cannot
+    ask again: their token is revoked and their login is gone with the soft-erase. So finishing
+    it is this service's job, not theirs. Each outcome names the erasure, whether it is now
+    complete, and what is still owed — never the account.
+    """
+    tried: list[str] = []
+    outcomes: list[dict[str, Any]] = []
+    while len(tried) < limit:
+        outcome = await _retry_one_erasure(tried)
+        if outcome is None:
+            break
+        outcomes.append(outcome)
+    return outcomes
+
+
+async def run_erasure_retry_loop(interval: int) -> None:
+    """Retry owed erasures every *interval* seconds; a failed pass is logged and tried again. Re-raises ``CancelledError``."""
+    while True:
+        try:
+            outcomes = await retry_pending_erasures()
+            if outcomes:
+                completed = sum(1 for outcome in outcomes if outcome["completed"])
+                logger.info("🧹 Erasure retry pass", retried=len(outcomes), completed=completed)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.error("❌ Erasure retry pass failed; retrying next interval", exc_info=True)
+        await asyncio.sleep(interval)
+
+
+@router.post("/api/admin/erasures/retry")
+async def retry_erasures(current_admin: Annotated[dict[str, Any], Depends(require_admin)]) -> JSONResponse:
+    """Run one erasure retry pass now, rather than waiting for the background loop.
+
+    For the operator who has just restored the graph or the cache and wants the erasures that
+    were waiting on it finished, and to see which, if any, are still owed.
+    """
+    pool = _require_pool()
+    outcomes = await retry_pending_erasures()
+    completed = sum(1 for outcome in outcomes if outcome["completed"])
+    await record_audit_entry(
+        pool=pool,
+        admin_id=str(current_admin.get("sub")),
+        action="erasure.retry",
+        details={"retried": len(outcomes), "completed": completed},
+    )
+    return JSONResponse(content={"retried": len(outcomes), "completed": completed, "erasures": outcomes})
+
+
 @router.post("/api/user/erasure", status_code=status.HTTP_202_ACCEPTED)
 async def request_erasure(
     body: ErasureRequest,
@@ -667,7 +874,11 @@ async def request_erasure(
     An app token presented here is not a first-party token and is rejected as a 401.
 
     Returns 202 with the erasure id. A failed Neo4j or Valkey step is reported in
-    `incomplete` rather than hidden, because the relational half has already committed.
+    `incomplete` rather than hidden, because the relational half has already committed. Such
+    an erasure is not complete: its `activity.erasures` row keeps `completed_at` NULL and
+    records what is owed in `notes`, and :func:`run_erasure_retry_loop` (or an operator,
+    through `POST /api/admin/erasures/retry`) finishes it. The caller cannot ask again — their
+    token is revoked below and the soft-erase has removed their login — so it must not have to.
     """
     user_id = _caller_id(current_user)
     await _verify_erasure_credentials(user_id, body)
@@ -689,10 +900,15 @@ async def request_erasure(
     # The pseudonym this process cached now names rows that no longer exist.
     activity.forget_subject(user_id)
 
-    incomplete = [failure for failure in (await _erase_neo4j(user_id), await _erase_valkey(user_id)) if failure is not None]
+    failures = await _run_cross_store_steps(user_id, _CROSS_STORE_STEPS)
+    await _record_first_attempt(erasure_id, user_id, failures)
+    incomplete = list(failures.values())
     await _revoke_caller_token(current_user)
 
-    logger.info("🧹 Erasure complete", erasure_id=erasure_id, incomplete=len(incomplete))
+    if incomplete:
+        logger.warning("⚠️ Erasure incomplete; the owed steps will be retried", erasure_id=erasure_id, pending=list(failures))
+    else:
+        logger.info("🧹 Erasure complete", erasure_id=erasure_id)
     return JSONResponse(
         status_code=status.HTTP_202_ACCEPTED,
         content={
