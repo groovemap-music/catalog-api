@@ -398,6 +398,11 @@ async def _start_service(_app: FastAPI) -> _LifecycleResources:
     if neo4j is not None:
         _neo4j = neo4j
     anthropic_client = _configure_routers(config, pool, valkey, _neo4j)
+    if anthropic_client is not None:
+        from api.nlq.config import NLQConfig  # noqa: PLC0415
+        from api.nlq.model_check import ensure_model_served  # noqa: PLC0415
+
+        await ensure_model_served(anthropic_client, NLQConfig.from_env().model)
     logger.info("✅ API service ready", port=API_PORT)
 
     await _activity.ensure_startup_partitions()

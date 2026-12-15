@@ -6,13 +6,20 @@ from os import getenv
 from common.config import get_secret
 
 
+DEFAULT_NLQ_MODEL = "claude-sonnet-5-5"
+
+# Claude's adaptive thinking counts against ``max_tokens``, so this must leave room for the reasoning
+# as well as the reply. It is a ceiling, not a target: the system prompts keep replies short.
+NLQ_MAX_OUTPUT_TOKENS = 16000
+
+
 @dataclass(frozen=True)
 class NLQConfig:
     """Configuration for the NLQ engine."""
 
     enabled: bool = False
     api_key: str | None = None
-    model: str = "claude-sonnet-4-20250514"
+    model: str = DEFAULT_NLQ_MODEL
     max_iterations: int = 5
     max_query_length: int = 500
     cache_ttl: int = 3600
@@ -29,7 +36,7 @@ class NLQConfig:
         return cls(
             enabled=getenv("NLQ_ENABLED", "false").lower() == "true",
             api_key=get_secret("NLQ_API_KEY"),
-            model=getenv("NLQ_MODEL", "claude-sonnet-4-20250514"),
+            model=getenv("NLQ_MODEL", DEFAULT_NLQ_MODEL),
             max_iterations=int(getenv("NLQ_MAX_ITERATIONS", "5")),
             max_query_length=int(getenv("NLQ_MAX_QUERY_LENGTH", "500")),
             cache_ttl=int(getenv("NLQ_CACHE_TTL", "3600")),

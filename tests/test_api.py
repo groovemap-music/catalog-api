@@ -1461,6 +1461,40 @@ class TestLifespanShutdownClosesAnthropicClient:
         api_module._neo4j = None
 
     @pytest.mark.asyncio
+    async def test_startup_fails_when_the_nlq_model_is_not_served(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from anthropic import NotFoundError
+
+        import api.api as api_module
+        from api.api import lifespan
+
+        monkeypatch.setenv("NLQ_ENABLED", "true")
+        monkeypatch.setenv("NLQ_API_KEY", "test-anthropic-key")
+        monkeypatch.setenv("NLQ_MODEL", "claude-sonnet-4-20250514")
+
+        mock_pool = MagicMock()
+        mock_pool.initialize = AsyncMock()
+        mock_anthropic_client = AsyncMock()
+        mock_anthropic_client.models.retrieve.side_effect = NotFoundError("model not found", response=MagicMock(status_code=404), body=None)
+
+        with (
+            patch("api.api.ApiConfig.from_env", return_value=self._make_config()),
+            patch("api.api.HealthServer"),
+            patch("api.api.AsyncPostgreSQLPool", return_value=mock_pool),
+            patch("api.api.reconcile_stale_sync_history", new_callable=AsyncMock),
+            patch("api.api.aiovalkey.from_url", new_callable=AsyncMock),
+            patch("api.api.AsyncResilientNeo4jDriver"),
+            patch("anthropic.AsyncAnthropic", return_value=mock_anthropic_client),
+            pytest.raises(RuntimeError, match="claude-sonnet-4-20250514"),
+        ):
+            async with lifespan(MagicMock()):
+                pass
+
+        api_module._pool = None
+        api_module._config = None
+        api_module._valkey = None
+        api_module._neo4j = None
+
+    @pytest.mark.asyncio
     async def test_shutdown_skips_anthropic_close_when_nlq_disabled(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """No client was ever created — shutdown must not error trying to close one."""
         import api.api as api_module
