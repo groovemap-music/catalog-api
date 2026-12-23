@@ -289,7 +289,6 @@ def test_client(
     _rarity_router.configure(mock_neo4j, mock_pool, mock_valkey)
 
     import api.routers.auth as _auth_router
-    from api.notifications import LogNotificationChannel
 
     _auth_router.configure(
         mock_pool,
@@ -297,7 +296,7 @@ def test_client(
         test_api_config,
         api_module._get_current_user,
         api_module._create_access_token,
-        notification_channel=LogNotificationChannel(),
+        notification_channel=AsyncMock(),
     )
 
     # Default the internal-insights shared secret on every request so the existing

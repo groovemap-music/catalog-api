@@ -32,7 +32,8 @@ catalog-admin-setup --list
 ```
 
 Passwords must contain at least eight characters. Running the create command for an existing
-email updates its password. The exact container invocation belongs in the deployment runbook.
+email updates its password (and makes that account an administrator), which is the reset path
+when password-reset email is not configured (`RESEND_API_KEY` unset). The exact container invocation belongs in the deployment runbook.
 
 ## Authentication and audit
 
