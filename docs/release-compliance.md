@@ -55,7 +55,12 @@ flowchart TD
 - `just release-dry-run` creates the wheel, source archive, checksums, third-party notice, SBOM,
   and provenance locally. It does not commit, tag, push, publish, or create a release.
 
-The thin workflow callers pin `groovemap-music/automation` by a reviewed forty-character commit.
+The thin workflow callers pin `groovemap-music/automation` as `@<forty-character commit SHA> # vX.Y.Z`,
+for example `@8e00573c94eac5e4f9a5cad6b989b51f6572fde5 # v0.1.0`. The SHA is the commit that the
+annotated automation tag dereferences to; the comment names the tag. Dependabot's github-actions
+updates read the comment to move the pin release by release. `just hygiene` reads only the bare SHA,
+which the trailing comment does not change. `tests/test_release_compliance.py` checks this shape, not
+a fixed SHA, so each bump keeps the check green.
 **Public-library cutover: complete.** The Python-library checkout is public, pinned to an
 immutable revision, and requires no private-package credentials. Pull requests from Dependabot
 use the ordinary `pull_request` event and the same `required` job, commands, and result job as
