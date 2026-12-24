@@ -13,9 +13,11 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from psycopg.rows import dict_row
 from valkey.exceptions import ValkeyError
 
+from api import login_throttle
 from api.auth import (
     _DUMMY_HASH,
     _hash_password,
+    _needs_rehash,
     _verify_password,
     create_challenge_token,
     decrypt_totp_secret,
@@ -160,6 +162,27 @@ async def register(request: Request, body: RegisterRequest) -> JSONResponse:  # 
     )
 
 
+async def _rehash_if_outdated(user_id: str, password: str, stored_hash: str) -> None:
+    """Upgrade a hash made with an older format or cost, now that the password is known to be right.
+
+    Compare-and-swap on the stored hash: a password change that commits meanwhile is never overwritten.
+    ``password_changed_at`` and the session-revocation marker are untouched, because the password is the
+    same. A failure here is logged and ignored; the user is signed in and the upgrade happens next time.
+    """
+    if _pool is None or not _needs_rehash(stored_hash):
+        return
+    try:
+        new_hash = _hash_password(password)
+        async with _pool.connection() as conn, conn.cursor() as cur:
+            await execute_sql(
+                cur,
+                "UPDATE users SET hashed_password = %s WHERE id = %s::uuid AND hashed_password = %s",
+                (new_hash, user_id, stored_hash),
+            )
+    except Exception:
+        logger.warning("⚠️ Password hash upgrade failed; will retry at next sign-in", user_id=user_id, exc_info=False)
+
+
 @router.post("/api/auth/login")
 @limiter.limit("5/minute")
 async def login(request: Request, body: LoginRequest) -> JSONResponse:  # noqa: ARG001
@@ -177,6 +200,10 @@ async def login(request: Request, body: LoginRequest) -> JSONResponse:  # noqa: 
     # can only see if `iat` predates the marker.
     credential_issued_at = int(datetime.now(UTC).timestamp())
 
+    # Per-account backoff, before any database or hashing work. Keyed on the submitted email, so an unknown
+    # account is answered exactly like a real one.
+    await login_throttle.raise_if_locked(_valkey, body.email)
+
     async with _pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
         await execute_sql(
             cur,
@@ -188,6 +215,7 @@ async def login(request: Request, body: LoginRequest) -> JSONResponse:  # noqa: 
     # H4: Constant-time check to prevent user enumeration via timing
     if user is None:
         _verify_password(body.password, _DUMMY_HASH)  # consume same time as real verify
+        await login_throttle.record_failure(_valkey, body.email)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Incorrect email or password",
@@ -196,11 +224,15 @@ async def login(request: Request, body: LoginRequest) -> JSONResponse:  # noqa: 
 
     password_ok = _verify_password(body.password, user["hashed_password"])
     if not password_ok or not user["is_active"]:
+        await login_throttle.record_failure(_valkey, body.email)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Incorrect email or password",
             headers={"WWW-Authenticate": "Bearer"},
         )
+
+    await login_throttle.reset(_valkey, body.email)
+    await _rehash_if_outdated(str(user["id"]), body.password, user["hashed_password"])
 
     # If TOTP 2FA is enabled, return a challenge instead of an access token
     if user.get("totp_enabled"):

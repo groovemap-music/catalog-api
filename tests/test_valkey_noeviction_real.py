@@ -91,7 +91,7 @@ from tests.valkey_noeviction_services import (
 pytestmark = [pytest.mark.integration, pytest.mark.valkey_noeviction]
 
 _PASSWORD = "testpassword"
-_NEW_PASSWORD = "newpassword123"
+_NEW_PASSWORD = "cobalt-heron-lantern-42"
 _RESET_TOKEN = "real-reset-token-abc"
 _RESET_KEY = f"reset:{_RESET_TOKEN}"
 _MARKER_KEY = f"password_changed:{TEST_USER_ID}"

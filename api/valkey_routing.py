@@ -65,6 +65,9 @@ CACHE_FAMILIES: Final[tuple[str, ...]] = (
 AUTH_FAMILIES: Final[tuple[str, ...]] = (
     "revoked:jti:",
     "password_changed:",
+    # Per-account failed-login throttle (api/login_throttle.py): evicting it would lift a lock.
+    "login_lock:",
+    "login_fail:",
     "reset:",
     "2fa_challenge:",
     "snapshot:",

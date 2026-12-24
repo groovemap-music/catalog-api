@@ -54,16 +54,47 @@ class TestB64UrlHelpers:
 class TestPasswordHashing:
     """Tests for _hash_password and _verify_password."""
 
-    def test_hash_produces_colon_separated_hex(self) -> None:
+    def test_hash_records_scheme_cost_salt_and_key(self) -> None:
         from api.auth import _hash_password
 
         hashed = _hash_password("mypassword")
-        assert ":" in hashed
-        parts = hashed.split(":")
-        assert len(parts) == 2
-        # Both parts are hex strings
-        bytes.fromhex(parts[0])
-        bytes.fromhex(parts[1])
+        scheme, iterations, salt, key = hashed.split("$")
+        assert scheme == "pbkdf2_sha256"
+        assert int(iterations) == 1_000  # the suite's test-only cost (tests/conftest.py)
+        bytes.fromhex(salt)
+        bytes.fromhex(key)
+
+    def test_production_cost_meets_owasp_minimum(self) -> None:
+        import api.auth as auth
+
+        assert auth.PBKDF2_ITERATIONS >= 600_000
+
+    def test_legacy_hash_still_verifies_and_needs_rehash(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import hashlib
+        import os
+
+        import api.auth as auth
+        from api.auth import _needs_rehash, _verify_password
+
+        monkeypatch.setattr(auth, "_HASH_ITERATIONS", 150_000)  # above the legacy 100,000, as production is
+        salt = os.urandom(32)
+        legacy = salt.hex() + ":" + hashlib.pbkdf2_hmac("sha256", b"old-password-12", salt, 100_000).hex()
+        assert _verify_password("old-password-12", legacy) is True
+        assert _verify_password("nope", legacy) is False
+        assert _needs_rehash(legacy) is True
+
+    def test_current_hash_does_not_need_rehash(self) -> None:
+        from api.auth import _hash_password, _needs_rehash
+
+        assert _needs_rehash(_hash_password("whatever-long-pw")) is False
+
+    def test_lower_cost_hash_needs_rehash(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import api.auth as auth
+
+        weak = auth._hash_password("pw-for-rehash-test")
+        monkeypatch.setattr(auth, "_HASH_ITERATIONS", 2_000)
+        assert auth._needs_rehash(weak) is True
+        assert auth._verify_password("pw-for-rehash-test", weak) is True
 
     def test_hash_is_different_each_time(self) -> None:
         from api.auth import _hash_password
@@ -203,7 +234,7 @@ class TestRegisterEndpoint:
 
         response = test_client.post(
             "/api/auth/register",
-            json={"email": TEST_USER_EMAIL, "password": "Password123!"},
+            json={"email": TEST_USER_EMAIL, "password": "Cobalt-Heron-Lantern-42"},
         )
         assert response.status_code == 201
         data = response.json()
@@ -226,7 +257,7 @@ class TestRegisterEndpoint:
             mock_cur.execute.reset_mock()
             response = test_client.post(
                 "/api/auth/register",
-                json={"email": TEST_USER_EMAIL, "password": "Password123!"},
+                json={"email": TEST_USER_EMAIL, "password": "Cobalt-Heron-Lantern-42"},
             )
         finally:
             auth_router._config = original
@@ -244,7 +275,7 @@ class TestRegisterEndpoint:
             mock_cur.execute.reset_mock()
             response = test_client.post(
                 "/api/auth/register",
-                json={"email": TEST_USER_EMAIL, "password": "Password123!"},
+                json={"email": TEST_USER_EMAIL, "password": "Cobalt-Heron-Lantern-42"},
             )
         finally:
             auth_router._config = original
@@ -270,7 +301,7 @@ class TestRegisterEndpoint:
 
         response = test_client.post(
             "/api/auth/register",
-            json={"email": "dup@example.com", "password": "Password123!"},
+            json={"email": "dup@example.com", "password": "Cobalt-Heron-Lantern-42"},
         )
         assert response.status_code == 201
         assert response.json()["message"] == "Registration processed"
@@ -284,7 +315,7 @@ class TestRegisterEndpoint:
 
         response = test_client.post(
             "/api/auth/register",
-            json={"email": "new@example.com", "password": "Password123!"},
+            json={"email": "new@example.com", "password": "Cobalt-Heron-Lantern-42"},
         )
         assert response.status_code == 500
 
@@ -331,7 +362,7 @@ class TestRegisterEndpoint:
 
         response = test_client.post(
             "/api/auth/register",
-            json={"email": "none@example.com", "password": "Password123!"},
+            json={"email": "none@example.com", "password": "Cobalt-Heron-Lantern-42"},
         )
         assert response.status_code == 500
 
@@ -354,7 +385,7 @@ class TestRegisterEndpoint:
         with capture_logs() as captured:
             response = test_client.post(
                 "/api/auth/register",
-                json={"email": TEST_USER_EMAIL, "password": "Password123!"},
+                json={"email": TEST_USER_EMAIL, "password": "Cobalt-Heron-Lantern-42"},
             )
         assert response.status_code == 201
 
@@ -1334,7 +1365,7 @@ class TestBlindRegistration:
 
     def test_duplicate_email_returns_201_not_409(self, test_client: TestClient, mock_cur: AsyncMock) -> None:
         mock_cur.execute.side_effect = Exception("unique constraint violation")
-        response = test_client.post("/api/auth/register", json={"email": "dup@example.com", "password": "Password123!"})
+        response = test_client.post("/api/auth/register", json={"email": "dup@example.com", "password": "Cobalt-Heron-Lantern-42"})
         assert response.status_code == 201
 
     def test_duplicate_and_success_return_same_body(self, test_client: TestClient, mock_cur: AsyncMock) -> None:
@@ -1343,11 +1374,11 @@ class TestBlindRegistration:
         # Success case
         mock_cur.execute.side_effect = None
         mock_cur.fetchone.return_value = {"id": TEST_USER_ID, "email": TEST_USER_EMAIL, "is_active": True, "created_at": datetime.now(UTC)}
-        r1 = test_client.post("/api/auth/register", json={"email": "a@b.com", "password": "Password123!"})
+        r1 = test_client.post("/api/auth/register", json={"email": "a@b.com", "password": "Cobalt-Heron-Lantern-42"})
 
         # Duplicate case
         mock_cur.execute.side_effect = Exception("duplicate key value violates unique constraint")
-        r2 = test_client.post("/api/auth/register", json={"email": "a@b.com", "password": "Password123!"})
+        r2 = test_client.post("/api/auth/register", json={"email": "a@b.com", "password": "Cobalt-Heron-Lantern-42"})
 
         assert r1.status_code == r2.status_code == 201
         assert r1.json() == r2.json()
@@ -1356,7 +1387,7 @@ class TestBlindRegistration:
         from datetime import UTC, datetime
 
         mock_cur.fetchone.return_value = {"id": TEST_USER_ID, "email": TEST_USER_EMAIL, "is_active": True, "created_at": datetime.now(UTC)}
-        response = test_client.post("/api/auth/register", json={"email": TEST_USER_EMAIL, "password": "Password123!"})
+        response = test_client.post("/api/auth/register", json={"email": TEST_USER_EMAIL, "password": "Cobalt-Heron-Lantern-42"})
         data = response.json()
         assert "id" not in data
         assert "hashed_password" not in data

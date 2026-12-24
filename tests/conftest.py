@@ -316,6 +316,16 @@ def test_client(
 
 
 @pytest.fixture(autouse=True)
+def fast_password_hashing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Hash new passwords at a token cost so the suite stays fast.
+
+    Test-only: production uses ``api.auth.PBKDF2_ITERATIONS`` (600,000) and has no setting that lowers it.
+    Verification reads the cost from the stored hash, so hashes of any cost still verify.
+    """
+    monkeypatch.setattr("api.auth._HASH_ITERATIONS", 1_000)
+
+
+@pytest.fixture(autouse=True)
 def unprefixed_valkey_keys(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
     """Run the suite with the key namespace disabled so existing tests assert bare key shapes.
 

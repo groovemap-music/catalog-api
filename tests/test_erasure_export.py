@@ -139,7 +139,7 @@ class TestErasureProcedure:
         parameters = next(call.args[1] for call in mock_cur.execute.await_args_list if "UPDATE users" in str(call.args[0]))
         assert parameters[0] == f"erased+{TEST_USER_ID}@invalid.groovemap"
         assert parameters[1] != password_hash(), "the replacement hash is fresh and random"
-        assert ":" in parameters[1], "it is still a hash nothing can present"
+        assert parameters[1].startswith("pbkdf2_sha256$"), "it is still a hash nothing can present"
 
     def test_the_erasure_record_carries_the_counts_and_an_empty_model_list(
         self, test_client: TestClient, auth_headers: dict[str, str], mock_cur: MagicMock
