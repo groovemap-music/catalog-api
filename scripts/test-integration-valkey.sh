@@ -7,7 +7,9 @@
 set -euo pipefail
 
 label="gm-catalog-api-valkey-it"
-valkey_image="${VALKEY_INTEGRATION_IMAGE:-valkey/valkey:9.1.2-alpine@sha256:48332870af354a799964c0012ae1194a0bf2bf894eb508f945810596dc2d8d11}"
+# shellcheck source=scripts/valkey-image.sh
+source "$(dirname "${BASH_SOURCE[0]}")/valkey-image.sh"
+valkey_image="${VALKEY_INTEGRATION_IMAGE:-${valkey_pinned_image}}"
 postgres_image="${POSTGRES_INTEGRATION_IMAGE:-postgres:19-alpine@sha256:cac45fb483caee3668946088a1c0532db89d5285c28dbfeac889b4068296e06f}"
 
 if ! docker info >/dev/null 2>&1; then

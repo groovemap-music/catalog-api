@@ -69,6 +69,15 @@ test:
 test-integration:
     bash scripts/test-integration.sh
 
+# Opt-in local stack: throwaway PostgreSQL, Neo4j and Valkey containers with the pinned database-schema
+# applied, then the API against them. Dev-only credentials are generated per start. See README "Run the service".
+dev-up:
+    bash scripts/dev-stack.sh up
+
+# Remove the dev stack's containers and volumes.
+dev-down:
+    bash scripts/dev-stack.sh down
+
 # Explicitly owned disposable Neo4j control for rarity zero-master sentinels.
 integration-rarity-neo4j:
     bash scripts/test-rarity-sentinel-neo4j.sh

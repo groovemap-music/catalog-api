@@ -7,6 +7,7 @@ import json
 import os
 import re
 import secrets
+import sys
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -37,6 +38,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from psycopg.errors import UndefinedTable
 from psycopg.rows import dict_row
 from pydantic import BaseModel, Field
 from slowapi import _rate_limit_exceeded_handler
@@ -279,6 +281,24 @@ async def _prewarm_search_cache() -> None:
             logger.debug("⚠️ Search pre-warm failed", term=term)
 
 
+DEPLOYMENT_REPOSITORY_URL = "https://github.com/groovemap-music/deployment"
+
+
+class SchemaMissingError(RuntimeError):
+    """The database answered, but the schema this service reads has not been applied to it."""
+
+
+def _missing_schema_error(error: UndefinedTable) -> SchemaMissingError:
+    """One line naming the missing relation and where the schema comes from. Carries no connection detail."""
+    found = re.search(r'relation "([^"]+)" does not exist', str(error))
+    relation = f'relation "{found.group(1)}"' if found else "a required relation"
+    return SchemaMissingError(
+        f"the database schema is missing ({relation} does not exist): the service creates no tables. "
+        f"For a local database run `just dev-up`; otherwise run schema-init from the deployment repository "
+        f"({DEPLOYMENT_REPOSITORY_URL})"
+    )
+
+
 async def _create_pool(config: ApiConfig) -> AsyncPostgreSQLPool:
     host, port = parse_postgres_host_port(config.postgres_host)
     pool = AsyncPostgreSQLPool(
@@ -299,7 +319,11 @@ async def _create_pool(config: ApiConfig) -> AsyncPostgreSQLPool:
     )
     await pool.initialize()
     logger.info("💾 Database pool initialized", min_connections=pool.min_connections, max_connections=pool.max_connections)
-    await reconcile_stale_sync_history(pool)
+    try:
+        await reconcile_stale_sync_history(pool)
+    except UndefinedTable as error:
+        await pool.close()
+        raise _missing_schema_error(error) from error
     return pool
 
 
@@ -1033,9 +1057,30 @@ def configure_telemetry() -> None:
     instrument_httpx()
 
 
+def _exit_if_schema_missing() -> None:  # pragma: no cover
+    """Stop with one line, not a lifespan traceback, when the database has no schema.
+
+    uvicorn prints the full traceback of any exception raised while the app starts, so the check runs
+    before it. Every other failure (bad settings, an unreachable dependency) is left to the normal start,
+    which reports it as before.
+    """
+
+    async def probe() -> None:
+        pool = await _create_pool(ApiConfig.from_env())
+        await pool.close()
+
+    try:
+        asyncio.run(probe())
+    except SchemaMissingError as error:
+        sys.exit(f"catalog-api: {error}")
+    except Exception:  # noqa: S110  # the real start reports it, with its own logging
+        pass
+
+
 def main() -> None:  # pragma: no cover
     """Entry point for the API service."""
     setup_logging("api", log_file=Path("/logs/api.log"))
+    _exit_if_schema_missing()
     configure_telemetry()
     print(STARTUP_BANNER)
     uvicorn.run(
