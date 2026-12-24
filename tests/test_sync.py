@@ -118,9 +118,44 @@ class TestTriggerSyncEndpoint:
         mock_cur: AsyncMock,
         auth_headers: dict[str, str],
     ) -> None:
-        mock_cur.fetchone.return_value = None
+        # First fetch: the Discogs link exists; second: the INSERT ... RETURNING yields nothing.
+        mock_cur.fetchone.side_effect = [{"linked": 1}, None]
         response = test_client.post("/api/sync", headers=auth_headers)
         assert response.status_code == 500
+
+    def test_trigger_sync_without_discogs_link_409(
+        self,
+        test_client: TestClient,
+        mock_cur: AsyncMock,
+        auth_headers: dict[str, str],
+    ) -> None:
+        from api.syncer import NO_DISCOGS_LINK_MESSAGE
+
+        mock_cur.fetchone.return_value = None  # no oauth_tokens row
+        with patch("api.routers.sync.asyncio.create_task") as create_task:
+            response = test_client.post("/api/sync", headers=auth_headers)
+
+        assert response.status_code == 409
+        assert response.json() == {"detail": NO_DISCOGS_LINK_MESSAGE}
+        create_task.assert_not_called()
+        statements = [str(call) for call in mock_cur.execute.call_args_list]
+        assert not any("sync_history" in sql for sql in statements)
+        assert any("oauth_tokens" in sql for sql in statements)
+
+    def test_trigger_sync_without_link_releases_lock_and_sets_no_cooldown(
+        self,
+        test_client: TestClient,
+        mock_cur: AsyncMock,
+        mock_valkey: AsyncMock,
+        auth_headers: dict[str, str],
+    ) -> None:
+        mock_cur.fetchone.return_value = None
+        mock_valkey.get.return_value = None
+        mock_valkey.set.return_value = True
+        response = test_client.post("/api/sync", headers=auth_headers)
+        assert response.status_code == 409
+        mock_valkey.setex.assert_not_called()
+        mock_valkey.delete.assert_awaited()
 
     def test_trigger_sync_token_without_sub_returns_401(self, test_client: TestClient) -> None:
         import base64

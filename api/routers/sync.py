@@ -16,7 +16,7 @@ from psycopg.rows import dict_row
 from api.auth import get_oauth_encryption_key
 from api.dependencies import validate_token
 from api.limiter import limiter
-from api.syncer import run_full_sync
+from api.syncer import NO_DISCOGS_LINK_MESSAGE, run_full_sync
 from api.valkey_errors import valkey_write_guard
 from api.valkey_keys import valkey_key
 
@@ -58,7 +58,15 @@ async def _get_current_user(
     return await validate_token(credentials.credentials, _config.jwt_secret_key, _valkey)
 
 
-@router.post("/api/sync", status_code=status.HTTP_202_ACCEPTED)
+@router.post(
+    "/api/sync",
+    status_code=status.HTTP_202_ACCEPTED,
+    responses={
+        202: {"description": "Sync started, or one is already running"},
+        409: {"description": "No Discogs account is linked; nothing was started and no sync_history row was written"},
+        429: {"description": "Sync cooldown is active"},
+    },
+)
 @limiter.limit("10/minute")
 async def trigger_sync(
     request: Request,  # noqa: ARG001 — required by slowapi rate limiter
@@ -145,6 +153,15 @@ async def _start_sync(user_id: str, pool: AsyncPostgreSQLPool, neo4j: AsyncResil
         content = {"sync_id": str(existing["id"]), "status": "already_running"} if existing else {"status": "already_running"}
         return JSONResponse(content=content, status_code=status.HTTP_202_ACCEPTED), False
     async with pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+        # No linked Discogs account: refuse before any history row or task exists. The syncer
+        # keeps its own check for a link removed between this request and the run.
+        await execute_sql(
+            cur,
+            "SELECT 1 AS linked FROM oauth_tokens WHERE user_id = %s::uuid AND provider = 'discogs' LIMIT 1",
+            (user_id,),
+        )
+        if not await cur.fetchone():
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=NO_DISCOGS_LINK_MESSAGE)
         await execute_sql(
             cur,
             "INSERT INTO sync_history (user_id, sync_type, status) VALUES (%s::uuid, 'full', 'running') RETURNING id",

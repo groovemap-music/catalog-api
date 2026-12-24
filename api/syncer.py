@@ -973,6 +973,9 @@ async def _reconcile_stale_wantlist(
     return [("wantlist.item_removed", {"item_id": _as_text(row["gm_item_id"])}) for row in removed if row["gm_item_id"] is not None]
 
 
+NO_DISCOGS_LINK_MESSAGE = "No Discogs OAuth token found for user. Please connect Discogs first."
+
+
 async def run_full_sync(
     user_uuid: UUID,
     sync_id: str,
@@ -1030,7 +1033,7 @@ async def _run_full_sync(
             token = await cur.fetchone()
 
             if not token:
-                raise ValueError("No Discogs OAuth token found for user. Please connect Discogs first.")
+                raise ValueError(NO_DISCOGS_LINK_MESSAGE)
 
             # Decrypt OAuth tokens if encryption key is configured
             access_token_value = decrypt_oauth_token(token["access_token"], oauth_encryption_key)
