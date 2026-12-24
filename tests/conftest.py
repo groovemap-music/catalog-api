@@ -33,6 +33,27 @@ from neo4j import AsyncResult, AsyncSession
 from psycopg import AsyncConnection, AsyncCursor, AsyncTransaction
 
 from api.config import ApiConfig
+from tests import tracked_fixture_guard
+
+
+@pytest.fixture(scope="session")
+def _committed_fixtures() -> dict[str, tracked_fixture_guard.Snapshot]:
+    """The state of ``tests/fixtures`` when the session started, refreshed after a reported write."""
+    return {"state": tracked_fixture_guard.snapshot()}
+
+
+@pytest.fixture(autouse=True)
+def _tests_never_write_committed_fixtures(_committed_fixtures: dict[str, tracked_fixture_guard.Snapshot]) -> Generator[None]:
+    """Fail the test that wrote, added, or removed a file under ``tests/fixtures``.
+
+    Golden files are compared against, never regenerated, by the suite: a test that needs to
+    exercise a writer points it at ``tmp_path``.
+    """
+    yield
+    found = tracked_fixture_guard.changes(_committed_fixtures["state"])
+    if found:
+        _committed_fixtures["state"] = tracked_fixture_guard.snapshot()  # blame only this test
+        pytest.fail("a test wrote into tests/fixtures (point it at tmp_path): " + "; ".join(found), pytrace=False)
 
 
 _TEST_MASTER_KEY = base64.urlsafe_b64encode(b"test-master-key-padded-to-32!!").decode("ascii")

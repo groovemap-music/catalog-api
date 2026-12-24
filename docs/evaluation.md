@@ -153,6 +153,9 @@ computed from these weights, so a deliberate change means four edits in one comm
 3. bump `BASELINE_VERSION`,
 4. regenerate the snapshot with `uv run python -m api.evaluation.report --update-expected`.
 
+`--expected PATH` sends that write elsewhere; the test suite uses it with `tmp_path` and never
+writes `tests/fixtures`, which a conftest guard enforces.
+
 The failing test says exactly this, so the rule is discoverable from the failure rather than
 from this page.
 

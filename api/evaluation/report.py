@@ -290,7 +290,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--update-expected",
         action="store_true",
-        help="overwrite tests/fixtures/golden/expected-metrics.json; only with a deliberate baseline change",
+        help="overwrite the expected-metrics snapshot; only with a deliberate baseline change",
+    )
+    parser.add_argument(
+        "--expected",
+        type=Path,
+        default=EXPECTED_METRICS_PATH,
+        help="snapshot path --update-expected writes (default: the committed tests/fixtures/golden/expected-metrics.json)",
     )
     arguments = parser.parse_args(argv)
 
@@ -300,7 +306,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(line)
     print(f"  report            {path}")
     if arguments.update_expected:
-        print(f"  snapshot          {write_expected_metrics(report)}")
+        print(f"  snapshot          {write_expected_metrics(report, arguments.expected)}")
     return 0
 
 
