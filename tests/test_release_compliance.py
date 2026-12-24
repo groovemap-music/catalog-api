@@ -132,7 +132,7 @@ def test_ci_uses_one_immutable_graph_for_every_trigger() -> None:
 
     jobs = workflow["jobs"]
     assert isinstance(jobs, dict)
-    assert set(jobs) == {"required"}
+    assert set(jobs) == {"required", "automation-pin"}
     required = jobs["required"]
     assert isinstance(required, dict)
     (raw_reference,) = _raw_automation_references("ci.yml")

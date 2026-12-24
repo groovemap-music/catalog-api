@@ -32,3 +32,16 @@ jobs:
       upload-codecov: true
     secrets:
       CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+  # A plain caller-owned job: it runs the repository's verifier on a bare runner and never touches
+  # the reusable workflow's check-command or setup-command. Require it in the repository ruleset.
+  automation-pin:
+    name: Automation pin
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 -I -B scripts/verify-automation-pin.py
