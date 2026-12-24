@@ -35,6 +35,8 @@ hygiene *args:
     cache="$(git rev-parse --git-common-dir)/publication-hygiene"
     script="$cache/$pin.py"
     if [[ "${1:-}" == --fetch ]]; then
+      # Refuse to fetch or run automation code unless the pin is the commit its # vX.Y.Z tag peels to.
+      python3 -I -B scripts/verify-automation-pin.py --require "$pin"
       if [[ ! -s "$script" ]]; then
         mkdir -p "$cache"
         work="$(mktemp -d "$cache/fetch.XXXXXX")"
