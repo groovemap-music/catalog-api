@@ -554,6 +554,15 @@ authentication. Verify and recovery complete a login instead: they take the shor
 | POST   | `/api/auth/2fa/recovery` | Challenge token | 5/min      | Use a recovery code to bypass 2FA    |
 | POST   | `/api/auth/2fa/disable`  | Yes             | —          | Disable 2FA for the account          |
 
+**Each code works once.** A code is accepted for the current 30-second step and one step either
+side, and every route that accepts one (verify, confirm, disable, admin login, account erasure)
+also requires its step to be newer than the last step accepted for that account. Sending the same
+code again, even with a new challenge token, or sending an older code after a newer one, gets the
+same "Invalid TOTP code" answer as a wrong code, and on verify and admin login it counts toward the
+lockout. The last accepted step is kept in the session Valkey (`totp:last_step:<user id>`, expiring
+after 120 s). With that Valkey unreachable no code is accepted: the route answers `503`. Recovery
+codes are one-time already.
+
 ### Discogs OAuth
 
 | Method | Path                           | Auth Required | Description                           |

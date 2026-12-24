@@ -70,6 +70,8 @@ AUTH_FAMILIES: Final[tuple[str, ...]] = (
     "login_fail:",
     "reset:",
     "2fa_challenge:",
+    # The last accepted TOTP step (api/totp_replay.py): evicting it would let a used code be replayed.
+    "totp:last_step:",
     "snapshot:",
     "discogs:oauth:state:",
     "sync:",

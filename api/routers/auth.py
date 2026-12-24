@@ -27,7 +27,6 @@ from api.auth import (
     get_totp_encryption_key,
     hash_recovery_code,
     rehash_if_outdated,
-    verify_totp_code,
 )
 from api.config import ApiConfig
 from api.dependencies import JwtKind, validate_token
@@ -45,6 +44,7 @@ from api.models import (
     TwoFactorVerifyModel,
 )
 from api.totp_lockout import check_totp_code, reset_totp_failures
+from api.totp_replay import accept_totp_code, forget_totp_steps
 from api.valkey_errors import VALKEY_UNAVAILABLE_ERRORS, valkey_write_guard, valkey_write_unavailable
 from api.valkey_keys import REVOKED_FALLBACK_TTL_SECONDS, valkey_key
 
@@ -632,6 +632,11 @@ async def twofa_setup(
                 detail="2FA is already enabled — disable it first before setting up again",
             )
 
+    # A new secret starts a fresh step history. Without this, re-enabling within ~90 s of a disable
+    # would refuse the new secret's first code as "older" than the old secret's last one. Safe because
+    # the guarded UPDATE above only matched with 2FA off, so no live secret's codes are re-admitted.
+    await forget_totp_steps(_valkey, str(user_id))
+
     otpauth_uri = f"otpauth://totp/GrooveMap:{email}?secret={secret}&issuer=GrooveMap"
 
     logger.info("🔐 2FA setup initiated", user_id=user_id)
@@ -670,8 +675,9 @@ async def twofa_confirm(
     if not row or not row.get("totp_secret"):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="2FA not set up — call /api/auth/2fa/setup first")
 
+    # Accepting the code claims its time step (api/totp_replay.py): a replayed code is refused like a wrong one.
     secret = decrypt_totp_secret(row["totp_secret"], totp_key)
-    if not verify_totp_code(secret, body.code):
+    if not await accept_totp_code(_valkey, str(user_id), secret, body.code):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid TOTP code")
 
     # Enable TOTP — guarded on the EXACT secret whose code was just verified
@@ -726,8 +732,10 @@ async def twofa_verify(request: Request, body: TwoFactorVerifyModel) -> JSONResp
     # check and the failed-attempt increment, and commits before we raise. The
     # challenge is intentionally NOT consumed until AFTER a successful
     # verification (below): consuming it first would burn the challenge on a
-    # single mistyped digit, forcing a full re-login for every typo.
-    check = await check_totp_code(_pool, user_id, body.code, _config.encryption_master_key)
+    # single mistyped digit, forcing a full re-login for every typo. A correct
+    # code is also accepted only once: the gate claims its time step, so the same
+    # code sent with a second challenge token is refused like a wrong code.
+    check = await check_totp_code(_pool, _valkey, user_id, body.code, _config.encryption_master_key)
     if check.failure_reason == "totp_invalid":
         logger.warning("⚠️ Failed 2FA attempt", user_id=user_id, attempts=check.failed_attempts)
     check.raise_for_failure()
@@ -885,7 +893,7 @@ async def twofa_disable(
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Encryption not configured")
 
     secret = decrypt_totp_secret(user["totp_secret"], totp_key)
-    if not verify_totp_code(secret, body.code):
+    if not await accept_totp_code(_valkey, str(user_id), secret, body.code):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid TOTP code")
 
     # Clear all TOTP fields

@@ -194,6 +194,7 @@ class TestErasureProcedure:
             f"snapshot:usercount:{TEST_USER_ID}",
             f"sync:lock:{TEST_USER_ID}",
             f"sync:cooldown:{TEST_USER_ID}",
+            f"totp:last_step:{TEST_USER_ID}",
         }
 
     def test_the_callers_token_is_revoked_last(self, test_client: TestClient, auth_headers: dict[str, str], mock_valkey: AsyncMock) -> None:
@@ -327,7 +328,7 @@ class TestErasureAuthentication:
         with (
             patch("api.routers.activity.get_totp_encryption_key", return_value="key"),
             patch("api.routers.activity.decrypt_totp_secret", return_value="SECRET"),
-            patch("api.routers.activity.verify_totp_code", return_value=False),
+            patch("api.routers.activity.accept_totp_code", AsyncMock(return_value=False)),
         ):
             response = test_client.post("/api/user/erasure", json={"password": PASSWORD, "code": "000000"}, headers=auth_headers)
 
@@ -340,7 +341,7 @@ class TestErasureAuthentication:
         with (
             patch("api.routers.activity.get_totp_encryption_key", return_value="key"),
             patch("api.routers.activity.decrypt_totp_secret", return_value="SECRET"),
-            patch("api.routers.activity.verify_totp_code", return_value=True),
+            patch("api.routers.activity.accept_totp_code", AsyncMock(return_value=True)),
             patch("api.activity.subject_for", AsyncMock(return_value=SUBJECT_ID)),
             patch("api.activity.record_event", AsyncMock()),
         ):

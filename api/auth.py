@@ -6,6 +6,7 @@ import hmac
 import json
 import os
 import secrets
+import time
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -235,10 +236,32 @@ def decrypt_totp_secret(encrypted: str, key: str) -> str:
         raise ValueError(f"Failed to decrypt TOTP secret: {exc}") from exc
 
 
+TOTP_VALID_WINDOW = 1
+"""Clock-skew allowance, in time steps either side of the current one."""
+
+TOTP_INTERVAL_SECONDS = 30
+"""The RFC 6238 time step every authenticator app uses (pyotp's default)."""
+
+
+def match_totp_step(secret: str, code: str, *, for_time: float | None = None) -> int | None:
+    """Return the time step (RFC 6238 counter) ``code`` is valid for, or ``None`` when it matches none.
+
+    Checks the current step and ``TOTP_VALID_WINDOW`` steps either side, comparing in constant time.
+    Callers that ACCEPT a code must not stop here: a code stays valid for its whole window, so it must
+    also be claimed with :func:`api.totp_replay.accept_totp_code`, which refuses a step already used.
+    """
+    totp = pyotp.TOTP(secret, interval=TOTP_INTERVAL_SECONDS)
+    current = totp.timecode(time.time() if for_time is None else for_time)
+    matched: int | None = None
+    for step in range(current - TOTP_VALID_WINDOW, current + TOTP_VALID_WINDOW + 1):
+        if hmac.compare_digest(str(code), str(totp.generate_otp(step))):
+            matched = step
+    return matched
+
+
 def verify_totp_code(secret: str, code: str) -> bool:
-    """Verify a TOTP code against a secret. Accepts ±1 time window."""
-    totp = pyotp.TOTP(secret)
-    return totp.verify(code, valid_window=1)
+    """Whether ``code`` matches ``secret`` within the ±1 step window. Says nothing about reuse (see :func:`match_totp_step`)."""
+    return match_totp_step(secret, code) is not None
 
 
 def generate_recovery_codes() -> tuple[list[str], list[str]]:
