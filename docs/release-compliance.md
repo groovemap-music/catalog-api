@@ -61,6 +61,22 @@ annotated automation tag dereferences to; the comment names the tag. Dependabot'
 updates read the comment to move the pin release by release. `just hygiene` reads only the bare SHA,
 which the trailing comment does not change. `tests/test_release_compliance.py` checks this shape, not
 a fixed SHA, so each bump keeps the check green.
+
+That shape does not prove the SHA is the release the comment names, so `scripts/verify-automation-pin.py`
+binds them. It reads every pin in `.github/workflows/*.yml`, then asks `groovemap-music/automation`'s own
+tags (`git ls-remote` of `refs/tags/vX.Y.Z` and `refs/tags/vX.Y.Z^{}`) which commit the tag peels to, and
+fails unless that is the pinned SHA. It never resolves the SHA itself, because GitHub also resolves
+fork-network commits. It fails closed on any line it cannot read as a pin, including backslashes,
+carriage returns, and quoted, flow, anchored, or multi-line `uses:` syntax.
+
+- `just hygiene --fetch` (so `just setup`) runs it first and refuses to fetch or run automation code
+  for a pin that is not its tag's commit. `just check` stays offline.
+- The `Automation pin` job in `ci.yml` runs it on every pull request, outside the reusable workflow, with
+  `contents: read`, no secrets, and no setup or check command.
+- **Operator action:** add `Automation pin` as a required status check in the repository ruleset. A job
+  that is not required does not block a merge.
+- `.github/CODEOWNERS` covers `.github/workflows/` and the verifier.
+- Background: automation's `docs/interfaces.md`, "Verifying that a pin is the release it names".
 **Public-library cutover: complete.** The Python-library checkout is public, pinned to an
 immutable revision, and requires no private-package credentials. Pull requests from Dependabot
 use the ordinary `pull_request` event and the same `required` job, commands, and result job as
