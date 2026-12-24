@@ -110,6 +110,9 @@ DISCOGS_USER_AGENT="GrooveMap-catalog-api/1.0 +https://github.com/groovemap-musi
 # Required for TOTP 2FA. Without it, OAuth tokens are stored unencrypted and 2FA is disabled.
 ENCRYPTION_MASTER_KEY=your-base64-master-key-here
 
+# Optional — allow public sign-ups via POST /api/auth/register (default false: refused with 403; create the first account with catalog-admin-setup)
+# REGISTRATION_ENABLED=false
+
 # Optional — Resend email for password reset notifications (when not set, no email is sent; only a "reset link generated" log line is written and the link itself is never logged)
 # RESEND_API_KEY=your-resend-api-key
 # RESEND_SENDER_EMAIL=noreply@yourdomain.com

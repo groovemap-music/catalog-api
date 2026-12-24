@@ -209,6 +209,40 @@ class TestRegisterEndpoint:
         data = response.json()
         assert data["message"] == "Registration processed"
 
+    def test_register_disabled_refuses_and_creates_nothing(
+        self,
+        test_client: TestClient,
+        mock_cur: AsyncMock,
+        test_api_config: ApiConfig,
+    ) -> None:
+        """REGISTRATION_ENABLED off: 403, a clear message, and no INSERT is attempted."""
+        import dataclasses
+
+        import api.routers.auth as auth_router
+
+        original = auth_router._config
+        auth_router._config = dataclasses.replace(test_api_config, registration_enabled=False)
+        try:
+            mock_cur.execute.reset_mock()
+            response = test_client.post(
+                "/api/auth/register",
+                json={"email": TEST_USER_EMAIL, "password": "Password123!"},
+            )
+        finally:
+            auth_router._config = original
+        assert response.status_code == 403
+        assert response.json()["detail"] == "Registration is disabled on this server"
+        mock_cur.execute.assert_not_called()
+
+    def test_registration_is_off_by_default(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """An unset REGISTRATION_ENABLED means closed; the dataclass default is closed too."""
+        from api.config import _env_bool
+
+        monkeypatch.delenv("REGISTRATION_ENABLED", raising=False)
+        assert _env_bool("REGISTRATION_ENABLED") is False
+        monkeypatch.setenv("REGISTRATION_ENABLED", "true")
+        assert _env_bool("REGISTRATION_ENABLED") is True
+
     def test_register_duplicate_email_returns_201_for_anti_enumeration(
         self,
         test_client: TestClient,

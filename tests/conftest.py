@@ -163,6 +163,7 @@ def test_api_config() -> ApiConfig:
         neo4j_username="neo4j",
         neo4j_password="testpassword",  # noqa: S106
         insights_internal_secret=TEST_INTERNAL_SECRET,
+        registration_enabled=True,
     )
 
 
