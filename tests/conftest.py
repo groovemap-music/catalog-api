@@ -121,6 +121,13 @@ def mock_pool(mock_conn: MagicMock) -> MagicMock:
     return pool
 
 
+def _mock_eval(script: str, *_args: Any) -> Any:
+    """Answer each Valkey script the API runs with its "nothing stored yet" result."""
+    from api.totp_replay import CLAIM_STEP_SCRIPT
+
+    return 1 if script == CLAIM_STEP_SCRIPT else [0, 1]
+
+
 @pytest.fixture
 def mock_valkey() -> AsyncMock:
     """Mock aiovalkey client."""
@@ -137,7 +144,8 @@ def mock_valkey() -> AsyncMock:
     valkey.incr = AsyncMock(return_value=1)
     valkey.delete = AsyncMock()
     # The per-account login throttle (api/login_throttle.py): not locked, first attempt.
-    valkey.eval = AsyncMock(return_value=[0, 1])
+    # The TOTP replay guard (api/totp_replay.py): the step is new, so a correct code is accepted.
+    valkey.eval = AsyncMock(side_effect=_mock_eval)
     valkey.aclose = AsyncMock()
     return valkey
 

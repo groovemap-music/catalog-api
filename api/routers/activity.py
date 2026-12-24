@@ -30,11 +30,13 @@ from psycopg.types.json import Jsonb
 
 import api.activity as activity
 from api.audit_log import record_audit_entry
-from api.auth import _hash_password, _verify_password, decrypt_totp_secret, get_totp_encryption_key, verify_totp_code
+from api.auth import _hash_password, _verify_password, decrypt_totp_secret, get_totp_encryption_key
 from api.cache import RecommendCache
 from api.dependencies import UnifiedAuth, require_admin, require_user, require_user_or_app_token
 from api.models import ActivityOutcomeRequest, ConsentUpdateRequest, ErasureRequest
 from api.snapshot_store import SnapshotStore
+from api.totp_replay import accept_totp_code
+from api.totp_replay import step_key as totp_step_key
 from api.valkey_keys import REVOKED_FALLBACK_TTL_SECONDS, valkey_key, valkey_pattern, with_legacy_keys, with_legacy_patterns
 from api.valkey_routing import strict_valkey
 
@@ -517,7 +519,9 @@ async def _verify_erasure_credentials(user_id: str, body: ErasureRequest) -> Non
     totp_key = get_totp_encryption_key(_config.encryption_master_key if _config else None)
     if not totp_key:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Encryption not configured")
-    if not verify_totp_code(decrypt_totp_secret(user["totp_secret"], totp_key), body.code):
+    # Accepting the code claims its time step (api/totp_replay.py): a replayed code is refused like a wrong one.
+    valkey = _valkey if _valkey is not None else activity.valkey_client()
+    if not await accept_totp_code(valkey, user_id, decrypt_totp_secret(user["totp_secret"], totp_key), body.code):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid TOTP code")
 
 
@@ -651,6 +655,7 @@ async def _erase_valkey(user_id: str) -> str | None:
                     SnapshotStore.user_count_key(user_id),
                     valkey_key(f"sync:lock:{user_id}"),
                     valkey_key(f"sync:cooldown:{user_id}"),
+                    totp_step_key(user_id),
                 ]
             )
         )

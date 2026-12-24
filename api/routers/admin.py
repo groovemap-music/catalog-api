@@ -153,7 +153,7 @@ async def admin_login(request: Request, body: AdminLoginRequest) -> JSONResponse
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 content={"detail": "Two-factor code required", "requires_2fa": True},
             )
-        check = await check_totp_code(_pool, admin_id, body.totp_code, _config.encryption_master_key)
+        check = await check_totp_code(_pool, _valkey, admin_id, body.totp_code, _config.encryption_master_key)
         if check.failure_reason is not None:
             logger.warning("⚠️ Failed admin 2FA attempt", user_id=admin_id, reason=check.failure_reason, attempts=check.failed_attempts)
             await record_audit_entry(

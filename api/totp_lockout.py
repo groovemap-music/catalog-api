@@ -4,6 +4,9 @@ Every login path that accepts a TOTP code (``/api/auth/2fa/verify`` and
 ``/api/admin/auth/login``) goes through :func:`check_totp_code`, so they share
 one counter (``users.totp_failed_attempts`` / ``users.totp_locked_until``): five
 wrong codes on either path lock both for 15 minutes.
+
+A correct code is accepted only once (:mod:`api.totp_replay`): a replayed or older time step is
+treated exactly like a wrong code, so it gets the same error and counts toward the lockout.
 """
 
 from __future__ import annotations
@@ -16,7 +19,8 @@ from common.query_debug import execute_sql
 from fastapi import HTTPException, status
 from psycopg.rows import dict_row
 
-from api.auth import decrypt_totp_secret, get_totp_encryption_key, verify_totp_code
+from api.auth import decrypt_totp_secret, get_totp_encryption_key
+from api.totp_replay import accept_totp_code
 
 
 TOTP_MAX_FAILED_ATTEMPTS = 5
@@ -86,7 +90,7 @@ class TotpCheck:
         return None
 
 
-async def check_totp_code(pool: Any, user_id: str, code: str, encryption_master_key: str | None) -> TotpCheck:
+async def check_totp_code(pool: Any, valkey: Any, user_id: str, code: str, encryption_master_key: str | None) -> TotpCheck:
     """Verify ``code`` for ``user_id`` under the shared lockout, recording a failure durably.
 
     The lockout GATE and the failed-attempt INCREMENT are atomic with each other:
@@ -96,6 +100,11 @@ async def check_totp_code(pool: Any, user_id: str, code: str, encryption_master_
     SELECT would hold no lock and N concurrent requests would each get a free guess).
     The transaction commits before the caller raises, so a failed or locked-out
     attempt is recorded even though the HTTP response is an error.
+
+    "Correct" means correct AND not used before: the code's time step is claimed in ``valkey``
+    (:func:`api.totp_replay.accept_totp_code`) while the row lock is held, and a step that is not newer
+    than the last accepted one is a failure like any wrong code. Valkey being unreachable raises, the
+    transaction rolls back, and nothing is accepted.
 
     A correct code does NOT reset the counter: the caller calls
     :func:`reset_totp_failures` once the rest of its login has succeeded.
@@ -128,7 +137,7 @@ async def check_totp_code(pool: Any, user_id: str, code: str, encryption_master_
 
             if totp_key and user is not None:
                 secret = decrypt_totp_secret(user["totp_secret"], totp_key)
-                code_ok = verify_totp_code(secret, code)
+                code_ok = await accept_totp_code(valkey, user_id, secret, code)
                 if not code_ok:
                     await execute_sql(cur, _RECORD_FAILURE_SQL, (user_id,))
                     updated = await cur.fetchone()

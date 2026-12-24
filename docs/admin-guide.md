@@ -59,7 +59,8 @@ alongside `email` and `password`. Without it, login answers `401` with
 `{"detail": "Two-factor code required", "requires_2fa": true}` and issues no token. A wrong code
 answers `401` and counts toward the same lockout as `/api/auth/2fa/verify`: five failures on
 either route lock the account's 2FA for 15 minutes (`429`), and a successful 2FA login on either
-route clears the counter.
+route clears the counter. Each code is accepted once: resending a code that already signed in, or
+an older one, is answered and counted like a wrong code, so wait for the next code to sign in again.
 
 Authentication failures do not log email addresses or secrets. Administrative mutations append
 an audit entry with the actor, action, target, and non-secret details.
