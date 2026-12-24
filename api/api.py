@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from importlib.metadata import metadata
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, cast
 
 import structlog
 import uvicorn
@@ -31,6 +31,7 @@ from common import (
     shutdown_telemetry,
     start_event_loop_monitor,
 )
+from common.health_server import HealthHandler
 from common.query_debug import execute_sql
 from fastapi import Depends, FastAPI, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -77,6 +78,8 @@ from api import __version__
 from api.admin_auth import longest_token_lifetime_seconds
 from api.auth import b64url_encode, decrypt_oauth_token, encrypt_oauth_token, get_oauth_encryption_key
 from api.config import ApiConfig
+from api.dependency_errors import install_dependency_unavailable_handler
+from api.dependency_health import STARTING, DependencyHealth, build_dependency_health, http_status_for, overall_status
 from api.genre_tree_store import run_refresh_loop as run_genre_tree_loop
 from api.import_cache import run_import_cache_watch
 from api.ledger_refresh import run_refresh_loop
@@ -135,6 +138,10 @@ _pool: AsyncPostgreSQLPool | None = None
 _config: ApiConfig | None = None
 _valkey: aiovalkey.Valkey | None = None
 _neo4j: AsyncResilientNeo4jDriver | None = None
+# Per-dependency health (api/dependency_health.py), built once the clients exist, and the event loop its probes
+# run on: the dedicated health server calls get_health_data() from its own thread.
+_dependency_health: DependencyHealth | None = None
+_loop: asyncio.AbstractEventLoop | None = None
 _running_syncs: dict[str, asyncio.Task[Any]] = {}
 _security = HTTPBearer()
 
@@ -150,13 +157,57 @@ API_PORT = 8004
 API_HEALTH_PORT = 8005
 
 
-def get_health_data() -> dict[str, Any]:
-    """Return health status for the API service."""
-    return {
-        "status": "healthy" if _pool else "starting",
+def _health_payload(checker: DependencyHealth | None, readings: dict[str, Any]) -> dict[str, Any]:
+    if _pool is None:
+        health_status = STARTING
+    elif checker is None:
+        health_status = "healthy"
+    else:
+        health_status = overall_status(readings)
+    payload: dict[str, Any] = {
+        "status": health_status,
         "service": "api",
         "timestamp": datetime.now(UTC).isoformat(),
     }
+    if readings:
+        payload["dependencies"] = {name: reading.as_dict() for name, reading in sorted(readings.items())}
+    return payload
+
+
+def get_health_data() -> dict[str, Any]:
+    """Return health status for the API service, with a reading per dependency.
+
+    Called by the dedicated health server from its own thread, so the probes are handed to the service's
+    event loop (api/dependency_health.py bounds and caches them). See that module for how the readings
+    become ``healthy``, ``degraded`` or ``unhealthy``.
+    """
+    checker = _dependency_health
+    if checker is None or _pool is None:
+        return _health_payload(None, {})
+    readings = checker.refresh_from_thread(_loop) if _loop is not None else checker.readings()
+    return _health_payload(checker, readings)
+
+
+async def get_health_data_async() -> dict[str, Any]:
+    """:func:`get_health_data` for callers already on the event loop (the application's ``/health``)."""
+    checker = _dependency_health
+    if checker is None or _pool is None:
+        return _health_payload(None, {})
+    return _health_payload(checker, await checker.refresh())
+
+
+class _ApiHealthHandler(HealthHandler):
+    """The shared health handler, except that ``degraded`` answers 200 (api/dependency_health.py says why)."""
+
+    def do_GET(self) -> None:
+        if self.path != "/health":
+            super().do_GET()
+            return
+        health_data = cast("HealthServer", self.server).get_health_data()
+        self.send_response(http_status_for(str(health_data.get("status"))))
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(json.dumps(health_data).encode())
 
 
 def _create_access_token(user_id: str, email: str, issued_at: int | None = None) -> tuple[str, int]:
@@ -394,14 +445,17 @@ class _LifecycleResources:
 
 
 async def _start_service(_app: FastAPI) -> _LifecycleResources:
-    global _pool, _config, _valkey, _neo4j
+    global _pool, _config, _valkey, _neo4j, _dependency_health, _loop
 
     logger.info("🚀 API service starting...")
+    _loop = asyncio.get_running_loop()
     _app.state.event_loop_monitor = start_event_loop_monitor()
     config = ApiConfig.from_env()
     _config = config
 
     health_server = HealthServer(API_HEALTH_PORT, get_health_data)
+    # Served per request, so swapping it before start_background() covers every connection.
+    health_server.RequestHandlerClass = _ApiHealthHandler
     health_server.start_background()
     logger.info("🏥 Health server started", port=API_HEALTH_PORT)
 
@@ -412,6 +466,7 @@ async def _start_service(_app: FastAPI) -> _LifecycleResources:
     neo4j = _create_neo4j(config)
     if neo4j is not None:
         _neo4j = neo4j
+    _dependency_health = build_dependency_health(pool, valkey, _neo4j)
     anthropic_client = _configure_routers(config, pool, valkey, _neo4j)
     if anthropic_client is not None:
         from api.nlq.config import NLQConfig  # noqa: PLC0415
@@ -622,6 +677,7 @@ def _create_application() -> FastAPI:
     application.state.limiter = limiter
     application.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)  # type: ignore[arg-type]
     install_neo4j_timeout_handler(application)
+    install_dependency_unavailable_handler(application)
     # Added first so CORS wraps it and a browser can read the refusal.
     application.add_middleware(RequestSizeLimitMiddleware)
     application.add_middleware(
@@ -652,8 +708,9 @@ async def security_headers(request: Request, call_next: Any) -> Any:
 @app.get("/health")
 @limiter.exempt
 async def health_check() -> JSONResponse:
-    """Service health check endpoint."""
-    return JSONResponse(content=get_health_data())
+    """Service health check endpoint: 200 while the API can serve (healthy or degraded), 503 otherwise."""
+    data = await get_health_data_async()
+    return JSONResponse(content=data, status_code=http_status_for(data["status"]))
 
 
 async def _get_app_config(key: str) -> str | None:

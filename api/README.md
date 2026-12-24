@@ -1679,6 +1679,10 @@ header: a missing or wrong header is `401`, and with the variable unset every ro
 | GET    | `/health` | 8004 | Health check on the main API server         |
 | GET    | `/health` | 8005 | Health check on the dedicated health server |
 
+Both report `healthy`, `degraded` (Neo4j or Valkey down, still HTTP 200) or `unhealthy` (PostgreSQL
+down, HTTP 503), with a reading per dependency. See
+[database resilience](../docs/database-resilience.md#health-and-observability).
+
 ## Development
 
 ### Running Locally
