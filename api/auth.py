@@ -11,11 +11,16 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pyotp
+import structlog
+from common.query_debug import execute_sql
 from cryptography.fernet import Fernet, InvalidToken
 from cryptography.hazmat.primitives import hashes as _hashes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF as _HKDF
 
 from api.valkey_keys import get_deny_with_legacy, valkey_key
+
+
+logger = structlog.get_logger(__name__)
 
 
 def b64url_encode(data: bytes) -> str:
@@ -137,6 +142,28 @@ def _needs_rehash(hashed_password: str) -> bool:
     except ValueError, TypeError:
         return False
     return iterations < _HASH_ITERATIONS
+
+
+async def rehash_if_outdated(pool: Any, user_id: str, password: str, stored_hash: str) -> None:
+    """Upgrade a hash made with an older format or cost, now that the password is known to be right.
+
+    Used by both sign-in routes (user and admin). Compare-and-swap on the stored hash: a password change that
+    commits meanwhile is never overwritten. ``password_changed_at`` and the session-revocation marker are
+    untouched, because the password is the same. A failure is logged and ignored; the caller is signed in and
+    the upgrade happens next time.
+    """
+    if pool is None or not _needs_rehash(stored_hash):
+        return
+    try:
+        new_hash = _hash_password(password)
+        async with pool.connection() as conn, conn.cursor() as cur:
+            await execute_sql(
+                cur,
+                "UPDATE users SET hashed_password = %s WHERE id = %s::uuid AND hashed_password = %s",
+                (new_hash, user_id, stored_hash),
+            )
+    except Exception:
+        logger.warning("⚠️ Password hash upgrade failed; will retry at next sign-in", user_id=user_id)
 
 
 # Pre-computed dummy hash for timing attack protection in login

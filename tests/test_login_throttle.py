@@ -2,9 +2,12 @@
 
 # ruff: noqa: ARG001  # several tests take the `valkey` fixture only for its side effect (it wires the fake into the router)
 
+import asyncio
+import math
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from valkey.exceptions import ConnectionError as ValkeyConnectionError
 
@@ -16,28 +19,40 @@ from tests.conftest import TEST_USER_EMAIL, make_sample_user_row
 
 
 class FakeValkey:
-    """Just enough Valkey for the throttle: get/incr/expire/setex/delete with a manual clock-free store."""
+    """Just enough Valkey for the throttle, with ``eval`` standing in for the reserve script.
+
+    ``eval`` runs the script's logic in plain Python with no ``await`` inside, so it is atomic exactly as a
+    server-side script is. Every command first yields to the event loop, so concurrent requests interleave
+    at command boundaries the way parallel connections do. (Python cannot execute the Lua itself; the script
+    is small and mirrored line for line below.)
+    """
 
     def __init__(self) -> None:
         self.data: dict[str, str] = {}
         self.ttl: dict[str, int] = {}
+        self.script: str | None = None
 
-    async def get(self, key: str) -> str | None:
-        return self.data.get(key)
-
-    async def incr(self, key: str) -> int:
-        self.data[key] = str(int(self.data.get(key, "0")) + 1)
-        return int(self.data[key])
-
-    async def expire(self, key: str, seconds: int) -> bool:
-        self.ttl[key] = seconds
-        return True
-
-    async def setex(self, key: str, seconds: int, value: str) -> None:
-        self.data[key] = value
-        self.ttl[key] = seconds
+    async def eval(self, script: str, numkeys: int, *args: object) -> list[int]:
+        await asyncio.sleep(0)
+        assert numkeys == 2
+        self.script = script
+        fail_key, lock_key = str(args[0]), str(args[1])
+        now, free, base, cap, ttl = (float(a) for a in args[2:7])  # type: ignore[arg-type]
+        unlock = float(self.data.get(lock_key, "0"))
+        if unlock > now:
+            return [1, math.ceil(unlock - now)]
+        n = int(self.data.get(fail_key, "0")) + 1
+        self.data[fail_key] = str(n)
+        self.ttl[fail_key] = int(ttl)
+        over = n - int(free)
+        if over > 0:
+            delay = min(base * 2 ** (min(over, 17) - 1), cap)
+            self.data[lock_key] = str(now + delay)
+            self.ttl[lock_key] = int(delay)
+        return [0, n]
 
     async def delete(self, *keys: str) -> None:
+        await asyncio.sleep(0)
         for key in keys:
             self.data.pop(key, None)
 
@@ -118,7 +133,7 @@ def test_other_accounts_are_unaffected(test_client: TestClient, mock_cur: AsyncM
 def test_valkey_down_fails_open_like_the_per_address_limiter(test_client: TestClient, mock_cur: AsyncMock, monkeypatch: pytest.MonkeyPatch) -> None:
     """The per-address limiter lives in process memory and never blocks sign-in on a store outage; neither does this."""
     broken = MagicMock()
-    for name in ("get", "incr", "expire", "setex", "delete"):
+    for name in ("eval", "delete"):
         setattr(broken, name, AsyncMock(side_effect=ValkeyConnectionError("down")))
     monkeypatch.setattr(auth_router, "_valkey", broken)
     mock_cur.fetchone = AsyncMock(return_value=make_sample_user_row(hashed_password=_hash_password("right-password-1")))
@@ -128,7 +143,7 @@ def test_valkey_down_fails_open_like_the_per_address_limiter(test_client: TestCl
 
 def test_outage_warning_is_rate_limited_and_leaks_nothing(test_client: TestClient, mock_cur: AsyncMock, monkeypatch: pytest.MonkeyPatch) -> None:
     broken = MagicMock()
-    for name in ("get", "incr", "expire", "setex", "delete"):
+    for name in ("eval", "delete"):
         setattr(broken, name, AsyncMock(side_effect=ValkeyConnectionError("down")))
     monkeypatch.setattr(auth_router, "_valkey", broken)
     monkeypatch.setattr(throttle, "_last_unavailable_warning", None)
@@ -192,3 +207,72 @@ def test_a_failed_rehash_does_not_fail_the_login(
 
     mock_cur.execute = AsyncMock(side_effect=_execute)
     assert _login(test_client, "old-password-12").status_code == 200  # type: ignore[attr-defined]
+
+
+@pytest.mark.asyncio
+async def test_parallel_burst_gets_no_more_than_the_free_failures_through(valkey: FakeValkey) -> None:
+    """The race the first version had: a burst checked the lock before any failure was recorded, so all of it passed."""
+    reached_password_check = 0
+
+    async def attempt() -> None:
+        nonlocal reached_password_check
+        try:
+            await throttle.reserve_attempt(valkey, TEST_USER_EMAIL)
+        except HTTPException:
+            return
+        await asyncio.sleep(0)  # the (slow) password check; the attempt is wrong
+        reached_password_check += 1
+
+    await asyncio.gather(*(attempt() for _ in range(50)))
+    assert reached_password_check == throttle.FREE_FAILURES + 1  # the free ones plus the one that starts the lock
+
+
+@pytest.mark.asyncio
+async def test_attempts_are_counted_before_the_password_is_checked(valkey: FakeValkey) -> None:
+    await throttle.reserve_attempt(valkey, TEST_USER_EMAIL)
+    assert list(valkey.data.values()) == ["1"]
+
+
+@pytest.mark.asyncio
+async def test_reserve_script_does_check_count_and_lock_in_one_eval() -> None:
+    script = throttle._RESERVE_ATTEMPT
+    assert script.index("GET") < script.index("INCR") < script.index("SET")
+    assert "EX" in script
+
+
+@pytest.mark.asyncio
+async def test_reserve_is_a_no_op_without_valkey() -> None:
+    assert await throttle.reserve_attempt(None, TEST_USER_EMAIL) is None
+
+
+def test_admin_login_is_throttled_and_upgrades_a_legacy_hash(monkeypatch: pytest.MonkeyPatch, test_client: TestClient, mock_cur: AsyncMock) -> None:
+    import hashlib
+    import os
+
+    import api.auth as auth
+    from tests.test_admin_endpoints import _make_admin_row
+
+    monkeypatch.setattr(auth, "_HASH_ITERATIONS", 150_000)  # above the legacy 100,000, as production is
+    fake = FakeValkey()
+    import api.routers.admin as admin_router
+
+    monkeypatch.setattr(admin_router, "_valkey", fake)
+    salt = os.urandom(32)
+    legacy = salt.hex() + ":" + hashlib.pbkdf2_hmac("sha256", b"admin-pass-long-1", salt, 100_000).hex()
+    row = _make_admin_row()
+    row["hashed_password"] = legacy
+    mock_cur.fetchone = AsyncMock(return_value=row)
+    mock_cur.execute.reset_mock()
+    limiter._storage.reset()
+    resp = test_client.post("/api/admin/auth/login", json={"email": row["email"], "password": "admin-pass-long-1"})
+    assert resp.status_code == 200
+    updates = [c for c in mock_cur.execute.call_args_list if "UPDATE users SET hashed_password" in str(c.args[0])]
+    assert len(updates) == 1
+    assert updates[0].args[1][2] == legacy
+    assert updates[0].args[1][0].startswith("pbkdf2_sha256$")
+    # And a run of wrong passwords locks it.
+    codes = []
+    for _ in range(throttle.FREE_FAILURES + 2):
+        limiter._storage.reset()
+        codes.append(test_client.post("/api/admin/auth/login", json={"email": "other-admin@example.com", "password": "wrong"}).status_code)
+    assert codes[-1] == 429

@@ -6,7 +6,8 @@ app's shared store for account-level security state, so it holds across workers 
 
 * The key is a hash of the normalised email, so an unknown account is throttled exactly like a
   real one: the 429 never reveals whether the account exists, and no email is stored in Valkey.
-* The first ``FREE_FAILURES`` wrong passwords cost nothing. Each later one locks the account for
+* Attempts are counted atomically BEFORE the password is checked (``reserve_attempt``), so parallel guesses
+  cannot slip past a lock that has not landed yet. The first ``FREE_FAILURES`` wrong passwords cost nothing. Each later one locks the account for
   twice as long as the last (``BASE_LOCK_SECONDS`` doubling, capped at ``MAX_LOCK_SECONDS``).
 * A success clears the counter and any lock. An idle counter expires after ``COUNTER_TTL_SECONDS``.
 * Valkey being unavailable fails open (a rate-limited warning): sign-in keeps working under the per-address limit.
@@ -18,7 +19,6 @@ Nothing here logs the email, the password or the hash.
 from __future__ import annotations
 
 import hashlib
-import math
 import time
 from typing import Any
 
@@ -77,41 +77,64 @@ def lock_seconds(failures: int) -> int:
     return min(MAX_LOCK_SECONDS, BASE_LOCK_SECONDS << min(over - 1, 16))
 
 
-async def raise_if_locked(valkey: Any, email: str) -> None:
-    """Raise the 429 (with ``Retry-After``) when ``email`` is inside a lock window."""
+# Check the lock, count this attempt, and start the next lock if the count calls for one, in ONE atomic step.
+# Counting the attempt BEFORE the password is checked is what stops a parallel burst: the attempt that crosses
+# the threshold sets the lock inside the script, so every attempt behind it is refused, and at most
+# FREE_FAILURES + 1 attempts per lock ever reach the password check. (A check-then-count design lets a whole
+# burst pass the check before the first failure is recorded.)
+# KEYS: fail counter, lock. ARGV: now, free attempts, base lock s, max lock s, counter ttl s.
+# Returns {1, seconds_left} when locked, else {0, attempts_so_far}.
+_RESERVE_ATTEMPT = """
+local unlock = tonumber(redis.call('GET', KEYS[2]) or '0')
+local now = tonumber(ARGV[1])
+if unlock > now then
+  return {1, math.ceil(unlock - now)}
+end
+local n = redis.call('INCR', KEYS[1])
+redis.call('EXPIRE', KEYS[1], tonumber(ARGV[5]))
+local over = n - tonumber(ARGV[2])
+if over > 0 then
+  local d = tonumber(ARGV[3])
+  local steps = math.min(over, 17)
+  for _ = 2, steps do
+    d = d * 2
+  end
+  d = math.min(d, tonumber(ARGV[4]))
+  redis.call('SET', KEYS[2], tostring(now + d), 'EX', d)
+end
+return {0, n}
+"""
+
+
+async def reserve_attempt(valkey: Any, email: str) -> None:
+    """Count one sign-in attempt for ``email``, or raise the 429 (with ``Retry-After``) when it is locked.
+
+    Call it before the password is checked. A correct password then calls :func:`reset`; a wrong one needs
+    nothing more, because the attempt is already counted.
+    """
     if valkey is None:
         return
     try:
-        until = await valkey.get(_lock_key(email))
+        locked, value = await valkey.eval(
+            _RESERVE_ATTEMPT,
+            2,
+            _fail_key(email),
+            _lock_key(email),
+            time.time(),
+            FREE_FAILURES,
+            BASE_LOCK_SECONDS,
+            MAX_LOCK_SECONDS,
+            COUNTER_TTL_SECONDS,
+        )
     except VALKEY_UNAVAILABLE_ERRORS:
-        _warn_unavailable("check")
+        _warn_unavailable("reserve")
         return
-    if not until:
-        return
-    try:
-        remaining = math.ceil(float(until) - time.time())
-    except TypeError, ValueError:
-        return
-    if remaining > 0:
+    if int(locked) == 1:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail=LOCKED_DETAIL,
-            headers={"Retry-After": str(remaining)},
+            headers={"Retry-After": str(max(1, int(value)))},
         )
-
-
-async def record_failure(valkey: Any, email: str) -> None:
-    """Count one wrong password for ``email`` and start or extend its lock."""
-    if valkey is None:
-        return
-    try:
-        failures = int(await valkey.incr(_fail_key(email)))
-        await valkey.expire(_fail_key(email), COUNTER_TTL_SECONDS)
-        delay = lock_seconds(failures)
-        if delay:
-            await valkey.setex(_lock_key(email), delay, str(time.time() + delay))
-    except VALKEY_UNAVAILABLE_ERRORS:
-        _warn_unavailable("record")
 
 
 async def reset(valkey: Any, email: str) -> None:

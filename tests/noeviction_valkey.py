@@ -38,6 +38,16 @@ class NoEvictionValkey:
         self.fill_after_writes: int | None = None
         self._writes = 0
 
+    async def eval(self, script: str, numkeys: int, *args: Any) -> Any:  # noqa: ARG002
+        """The login throttle's reserve script. fakeredis cannot run Lua here, so answer "not locked, first attempt".
+
+        Not recorded in ``events``: the tests assert on the order of the writes under test. A full server rejects
+        the script like any write, which the throttle must survive (it fails open).
+        """
+        if self.full:
+            raise OutOfMemoryError(OOM_MESSAGE)
+        return [0, 1]
+
     def __getattr__(self, name: str) -> Any:
         attr = getattr(self._inner, name)
         if name not in self.WRITE_COMMANDS:

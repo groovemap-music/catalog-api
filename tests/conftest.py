@@ -115,6 +115,8 @@ def mock_valkey() -> AsyncMock:
     # The NLQ daily budget counter (api/nlq/budget.py): the first query of the day.
     valkey.incr = AsyncMock(return_value=1)
     valkey.delete = AsyncMock()
+    # The per-account login throttle (api/login_throttle.py): not locked, first attempt.
+    valkey.eval = AsyncMock(return_value=[0, 1])
     valkey.aclose = AsyncMock()
     return valkey
 
