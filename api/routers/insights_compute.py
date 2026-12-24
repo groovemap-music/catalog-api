@@ -71,7 +71,7 @@ async def require_internal_secret(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Internal insights API is not configured",
         )
-    if not x_internal_secret or not secrets.compare_digest(x_internal_secret, configured):
+    if not x_internal_secret or not secrets.compare_digest(x_internal_secret.encode("utf-8"), configured.encode("utf-8")):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or missing internal API credentials",

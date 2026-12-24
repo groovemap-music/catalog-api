@@ -20,6 +20,15 @@ Breaking path or envelope changes require a new contract version and a coordinat
 rollout. Authentication material is deliberately absent: the contract states shape,
 not deployment secrets.
 
+## Path parameters that carry a slash
+
+A path written `{name:path}` in a consumer registry means the value may contain `/`, sent
+either as `%2F` or as written. The `node` and `node_label` operations (`node_id`) and the
+`lookup` operation (`value`) are declared this way. The producer refuses a value that is empty
+or has a `.` or `..` segment with the `404` an unknown route gets. OpenAPI shows the same
+paths without `:path`. This widens v1: every request that resolved before still resolves,
+except that a trailing slash is now part of the value instead of being redirected away.
+
 ## Graph Explorer v1 promotion
 
 The producer registry is `graph-explorer/v1/routes.json`. The reviewed source revision for

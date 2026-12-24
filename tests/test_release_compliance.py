@@ -3,6 +3,7 @@
 import re
 from pathlib import Path
 
+import pytest
 import yaml
 
 from api.api import STARTUP_BANNER
@@ -10,9 +11,16 @@ from api.config import DEFAULT_DISCOGS_USER_AGENT, ApiConfig
 
 
 ROOT = Path(__file__).parent.parent
-AUTOMATION_CI_REVISION = "233a6a1d2c29f8c8fe6a7c36b19dc385936a044c"
-AUTOMATION_RELEASE_REVISION = "233a6a1d2c29f8c8fe6a7c36b19dc385936a044c"
-PYTHON_LIBRARIES_REVISION = "c440b6f8c23850ab20eb2851d4603cb63a58ce91"
+PYTHON_LIBRARIES_REVISION = "a81314453ac6d72870d415567d0fac330e5a9278"
+
+# Callers pin automation as `@<full commit SHA> # vX.Y.Z` so Dependabot can move the pin release by
+# release. The shape is checked here, not a fixed SHA, so a Dependabot bump keeps this test green.
+_AUTOMATION_PREFIX = "groovemap-music/automation/.github/workflows/"
+_SEMVER = (
+    r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)"
+    r"(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?"
+)
+_AUTOMATION_PIN = re.compile(rf"[0-9a-f]{{40}} # v{_SEMVER}")
 
 
 def _workflow(name: str) -> dict[str, object]:
@@ -21,16 +29,26 @@ def _workflow(name: str) -> dict[str, object]:
     return document
 
 
+def _raw_automation_references(name: str) -> list[str]:
+    # YAML drops comments, so the `# vX.Y.Z` marker has to be read from the raw text.
+    text = (ROOT / ".github" / "workflows" / name).read_text()
+    pattern = rf"^[ \t]*(?:-[ \t]+)?uses:[ \t]*({re.escape(_AUTOMATION_PREFIX)}[^\n]*)$"
+    return [reference.rstrip() for reference in re.findall(pattern, text, re.MULTILINE)]
+
+
 def _dependabot() -> dict[str, object]:
     document = yaml.safe_load((ROOT / ".github" / "dependabot.yml").read_text())
     assert isinstance(document, dict)
     return document
 
 
-def _assert_full_automation_pin(reference: object, workflow: str, revision: str) -> None:
-    expected = f"groovemap-music/automation/.github/workflows/{workflow}@{revision}"
-    assert reference == expected
-    assert re.fullmatch(r"[0-9a-f]{40}", revision)
+def _is_full_automation_pin(reference: str, workflow: str) -> bool:
+    prefix = re.escape(f"{_AUTOMATION_PREFIX}{workflow}@")
+    return re.fullmatch(prefix + _AUTOMATION_PIN.pattern, reference) is not None
+
+
+def _assert_full_automation_pin(reference: str, workflow: str) -> None:
+    assert _is_full_automation_pin(reference, workflow), f"automation pin has the wrong shape: {reference}"
 
 
 def _indexed_document_paths() -> tuple[Path, ...]:
@@ -63,6 +81,48 @@ def _maintained_document_paths() -> tuple[Path, ...]:
     )
 
 
+_CI_PATH = f"{_AUTOMATION_PREFIX}reusable-ci.yml@"
+_V010_SHA = "8e00573c94eac5e4f9a5cad6b989b51f6572fde5"
+_BUMPED_SHA = "233a6a1d2c29f8c8fe6a7c36b19dc385936a044c"
+
+
+@pytest.mark.parametrize(
+    "reference",
+    [
+        pytest.param(f"{_CI_PATH}{_V010_SHA} # v0.1.0", id="v0.1.0-pin"),
+        pytest.param(f"{_CI_PATH}{_BUMPED_SHA} # v0.2.0", id="dependabot-bumped-sha"),
+        pytest.param(f"{_CI_PATH}{_BUMPED_SHA} # v1.0.0-rc.1", id="prerelease-version"),
+    ],
+)
+def test_automation_pin_shape_accepts_full_sha_with_semver_comment(reference: str) -> None:
+    assert _is_full_automation_pin(reference, "reusable-ci.yml")
+
+
+@pytest.mark.parametrize(
+    "reference",
+    [
+        pytest.param(f"{_CI_PATH}{_V010_SHA}", id="missing-comment"),
+        pytest.param(f"{_CI_PATH}{_V010_SHA} #", id="empty-comment"),
+        pytest.param(f"{_CI_PATH}{_V010_SHA} # 0.1.0", id="comment-without-v"),
+        pytest.param(f"{_CI_PATH}{_V010_SHA} # v0.1", id="comment-not-semver"),
+        pytest.param(f"{_CI_PATH}{_V010_SHA} # main", id="comment-not-version"),
+        pytest.param(f"{_CI_PATH}{_V010_SHA[:-1]} # v0.1.0", id="short-sha"),
+        pytest.param(f"{_CI_PATH}{_V010_SHA}0 # v0.1.0", id="long-sha"),
+        pytest.param(f"{_CI_PATH}{_V010_SHA.upper()} # v0.1.0", id="uppercase-sha"),
+        pytest.param(f"{_CI_PATH}v0.1.0", id="mutable-tag-ref"),
+        pytest.param(f"{_CI_PATH}main # v0.1.0", id="branch-ref"),
+    ],
+)
+def test_automation_pin_shape_rejects_unpinned_or_malformed_references(reference: str) -> None:
+    assert not _is_full_automation_pin(reference, "reusable-ci.yml")
+
+
+def test_automation_pin_shape_is_scoped_to_the_named_reusable_workflow() -> None:
+    reference = f"{_AUTOMATION_PREFIX}reusable-release.yml@{_V010_SHA} # v0.1.0"
+    assert _is_full_automation_pin(reference, "reusable-release.yml")
+    assert not _is_full_automation_pin(reference, "reusable-ci.yml")
+
+
 def test_ci_uses_one_immutable_graph_for_every_trigger() -> None:
     workflow = _workflow("ci.yml")
     # PyYAML implements YAML 1.1 and parses the plain key ``on`` as ``True``.
@@ -75,7 +135,9 @@ def test_ci_uses_one_immutable_graph_for_every_trigger() -> None:
     assert set(jobs) == {"required"}
     required = jobs["required"]
     assert isinstance(required, dict)
-    _assert_full_automation_pin(required["uses"], "reusable-ci.yml", AUTOMATION_CI_REVISION)
+    (raw_reference,) = _raw_automation_references("ci.yml")
+    _assert_full_automation_pin(raw_reference, "reusable-ci.yml")
+    assert required["uses"] == raw_reference.split(" #", maxsplit=1)[0]
     assert "if" not in required
 
     inputs = required["with"]
@@ -117,6 +179,14 @@ def test_release_callers_pin_distinct_artifacts_and_repository_named_images() ->
     assert isinstance(jobs, dict)
     assert set(jobs) == {"release", "release-performance"}
 
+    raw_references = _raw_automation_references("release.yml")
+    assert len(raw_references) == len(jobs)
+    for raw_reference in raw_references:
+        _assert_full_automation_pin(raw_reference, "reusable-release.yml")
+    assert [jobs[name]["uses"] for name in ("release", "release-performance")] == [
+        reference.split(" #", maxsplit=1)[0] for reference in raw_references
+    ]
+
     expected_artifact_identities = {
         "release": "catalog-api-v0.1.0-primary",
         "release-performance": "catalog-api-v0.1.0-performance",
@@ -128,7 +198,6 @@ def test_release_callers_pin_distinct_artifacts_and_repository_named_images() ->
     ):
         job = jobs[name]
         assert isinstance(job, dict)
-        _assert_full_automation_pin(job["uses"], "reusable-release.yml", AUTOMATION_RELEASE_REVISION)
         inputs = job["with"]
         assert isinstance(inputs, dict)
         assert inputs["repository-name"] == "catalog-api"

@@ -39,7 +39,9 @@ def decode_token(token: str, secret: str) -> dict[str, Any]:
     header_b64, body_b64, sig_b64 = parts
     signing_input = f"{header_b64}.{body_b64}".encode("ascii")
     expected_sig = b64url_encode(hmac.new(secret.encode("utf-8"), signing_input, hashlib.sha256).digest())
-    if not hmac.compare_digest(sig_b64, expected_sig):
+    # Bytes, not str: compare_digest raises TypeError on a str holding non-ASCII characters, which
+    # a client controls through the Authorization header and which would surface as a 500.
+    if not hmac.compare_digest(sig_b64.encode("utf-8"), expected_sig.encode("ascii")):
         raise ValueError("Invalid token signature")
     payload: dict[str, Any] = json.loads(b64url_decode(body_b64))
     exp = payload.get("exp")

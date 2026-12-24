@@ -234,6 +234,24 @@ class TestRegisterEndpoint:
         assert response.json()["detail"] == "Registration is disabled on this server"
         mock_cur.execute.assert_not_called()
 
+    def test_register_refused_when_api_not_configured(self, test_client: TestClient, mock_cur: AsyncMock) -> None:
+        """No config loaded must fail closed (503), never fall through to creating an account."""
+        import api.routers.auth as auth_router
+
+        original = auth_router._config
+        auth_router._config = None
+        try:
+            mock_cur.execute.reset_mock()
+            response = test_client.post(
+                "/api/auth/register",
+                json={"email": TEST_USER_EMAIL, "password": "Password123!"},
+            )
+        finally:
+            auth_router._config = original
+        assert response.status_code == 503
+        assert response.json()["detail"] == "Service not ready"
+        mock_cur.execute.assert_not_called()
+
     def test_registration_is_off_by_default(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """An unset REGISTRATION_ENABLED means closed; the dataclass default is closed too."""
         from api.config import _env_bool
