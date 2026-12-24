@@ -17,6 +17,7 @@ lint:
 
 contract-check:
     uv run python scripts/check-contracts.py
+    uv run python scripts/check_schema_pin.py
 
 secret-scan:
     gitleaks git --redact --no-banner
