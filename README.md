@@ -52,6 +52,17 @@ the required settings from the
 uv run python -m api.api    # or the installed equivalent: catalog-api
 ```
 
+To run it from this repository alone, `just dev-up` starts throwaway PostgreSQL, Neo4j and Valkey
+containers (the images pinned by `scripts/test-integration.sh` and `scripts/test-integration-valkey.sh`),
+applies the pinned `database-schema` DDL, and runs the API against them on port 8004 with credentials
+generated for that start (nothing is written to disk). `just dev-down` removes the containers and their
+volumes. It does not start RabbitMQ, the extractors or anything that calls Discogs, Anthropic or Resend,
+so those features are off or answer as unconfigured. It is opt-in: `just check` never runs it. The default
+Valkey image is the deployment pin and docker pulls it on first run if it is not already local; set
+`VALKEY_DEV_IMAGE` to use another. Production runs from the `deployment` repository, which owns the schema:
+the service creates no tables, and against an empty database it stops with a one-line message naming the
+missing relation.
+
 Deployment notes: PgBouncer in front of PostgreSQL must use **session** pool mode (the automatic
 re-attachment trigger holds a session-level advisory lock), the runtime role needs no superuser,
 and every Valkey key is namespaced with `VALKEY_KEY_PREFIX` (default `groovemap:`) so a Valkey
