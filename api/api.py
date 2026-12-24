@@ -74,7 +74,7 @@ import api.routers.taste as _taste_router
 import api.routers.user as _user_router
 import api.syncer as _syncer
 from api import __version__
-from api.admin_auth import ADMIN_TOKEN_EXPIRE_MINUTES
+from api.admin_auth import longest_token_lifetime_seconds
 from api.auth import b64url_encode, decrypt_oauth_token, encrypt_oauth_token, get_oauth_encryption_key
 from api.config import ApiConfig
 from api.genre_tree_store import run_refresh_loop as run_genre_tree_loop
@@ -99,7 +99,7 @@ from api.services.discogs import (
 from api.syncer import reconcile_stale_sync_history
 from api.telemetry import instrument_valkey
 from api.valkey_errors import valkey_write_guard
-from api.valkey_keys import REVOKED_FALLBACK_TTL_SECONDS, configure_revocable_lifetime, prepare_legacy_keys, valkey_key
+from api.valkey_keys import configure_revocable_lifetime, prepare_legacy_keys, valkey_key
 from api.valkey_routing import route_valkey
 
 
@@ -259,7 +259,7 @@ def _host_of(url: str) -> str:
 async def _create_valkey(config: ApiConfig) -> aiovalkey.Valkey:
     valkey = instrument_valkey(await aiovalkey.from_url(config.valkey_url, decode_responses=True))
     logger.info("✅ Valkey connected", host=_host_of(config.valkey_url))
-    configure_revocable_lifetime(max(config.jwt_expire_minutes * 60, ADMIN_TOKEN_EXPIRE_MINUTES * 60, REVOKED_FALLBACK_TTL_SECONDS))
+    configure_revocable_lifetime(longest_token_lifetime_seconds(config.jwt_expire_minutes))
     await prepare_legacy_keys(valkey)
     if not config.cache_valkey_url:
         return valkey

@@ -14,6 +14,7 @@ from psycopg.rows import dict_row
 from valkey.exceptions import ValkeyError
 
 from api import login_throttle
+from api.admin_auth import longest_token_lifetime_seconds
 from api.auth import (
     _DUMMY_HASH,
     _hash_password,
@@ -380,7 +381,7 @@ async def _write_password_changed_marker(user_id: str) -> None:
     if _valkey is None or _config is None:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Service not ready")
     now_ts = int(datetime.now(UTC).timestamp())
-    await _valkey.setex(valkey_key(f"password_changed:{user_id}"), _config.jwt_expire_minutes * 60, str(now_ts))
+    await _valkey.setex(valkey_key(f"password_changed:{user_id}"), longest_token_lifetime_seconds(_config.jwt_expire_minutes), str(now_ts))
 
 
 async def _commit_password_change(user_id: str, hashed_password: str, *, operation: str, reset_token_key: str | None = None) -> None:
@@ -419,7 +420,7 @@ async def _commit_password_change(user_id: str, hashed_password: str, *, operati
                 (hashed_password, user_id),
             )
             # Bulk-revoke third-party app tokens too. password_changed:{user_id} only
-            # gates JWT validation and TTLs out after jwt_expire_minutes, so it can
+            # gates JWT validation and TTLs out after the longest token lifetime, so it can
             # never durably revoke app tokens (which carry no expiry by design) —
             # revoking the rows themselves is the only correct fix.
             await execute_sql(
