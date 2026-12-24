@@ -63,7 +63,7 @@ which the trailing comment does not change. `tests/test_release_compliance.py` c
 a fixed SHA, so each bump keeps the check green.
 
 That shape does not prove the SHA is the release the comment names, so `scripts/verify-automation-pin.py`
-binds them. It reads every pin in `.github/workflows/*.yml`, then asks `groovemap-music/automation`'s own
+binds them. It reads every pin in `.github/workflows/*.yml` and `*.yaml`, then asks `groovemap-music/automation`'s own
 tags (`git ls-remote` of `refs/tags/vX.Y.Z` and `refs/tags/vX.Y.Z^{}`) which commit the tag peels to, and
 fails unless that is the pinned SHA. It never resolves the SHA itself, because GitHub also resolves
 fork-network commits. It fails closed on any line it cannot read as a pin, including backslashes,

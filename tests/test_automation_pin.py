@@ -146,6 +146,15 @@ def test_a_second_workflow_pin_is_collected(tmp_path: Path) -> None:
     assert pin.scan_workflows(tmp_path) == [(OTHER, "v0.2.0"), (SHA, "v0.1.0")]
 
 
+def test_a_yaml_suffix_workflow_is_scanned_too(tmp_path: Path) -> None:
+    (tmp_path / "a.yml").write_text(_workflow(f"    uses: {PIN}"))
+    (tmp_path / "b.yaml").write_text(_workflow(f"    uses: {USES}@{OTHER} # v0.1.0"))
+    assert pin.scan_workflows(tmp_path) == [(OTHER, "v0.1.0"), (SHA, "v0.1.0")]
+    (tmp_path / "c.YAML").write_text(_workflow(f"    uses: '{PIN}'"))
+    with pytest.raises(pin.PinError):
+        pin.scan_workflows(tmp_path)
+
+
 def test_this_repositorys_workflows_have_only_readable_pins() -> None:
     pins = pin.scan_workflows()
     assert pins
