@@ -45,7 +45,7 @@ from api.models import (
     TwoFactorVerifyModel,
 )
 from api.totp_lockout import check_totp_code, reset_totp_failures
-from api.valkey_errors import valkey_write_guard
+from api.valkey_errors import VALKEY_UNAVAILABLE_ERRORS, valkey_write_guard, valkey_write_unavailable
 from api.valkey_keys import REVOKED_FALLBACK_TTL_SECONDS, valkey_key
 
 
@@ -63,6 +63,8 @@ _config: ApiConfig | None = None
 _get_current_user_fn: Any = None
 _create_access_token_fn: Any = None
 _notification_channel: Any = None
+
+ALERT_LOGIN_SESSION_UNVERIFIABLE = "login_session_unverifiable"
 
 _security = HTTPBearer()
 
@@ -163,6 +165,32 @@ async def register(request: Request, body: RegisterRequest) -> JSONResponse:  # 
     )
 
 
+async def _issue_access_token(user_id: str, email: str, issued_at: int | None) -> tuple[str, int]:
+    """Mint an access token and prove it will be accepted before handing it out.
+
+    Every request checks a token's revocation state in Valkey (``validate_token``), and refuses when it
+    cannot. With Valkey unreachable, sign-in used to answer 200 with a token that every later request
+    rejected (gm-catalog-api-j33m). The new token now goes through the same check first: if Valkey cannot
+    answer, sign-in is a 503 and no token leaves; a token revoked in the meantime (a password change
+    committed during sign-in) is the 401 any request would get.
+    """
+    if _config is None:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Service not ready")
+    access_token, expires_in = _create_access_token_fn(user_id, email, issued_at=issued_at)
+    try:
+        await validate_token(access_token, _config.jwt_secret_key, _valkey)
+    except VALKEY_UNAVAILABLE_ERRORS as exc:
+        raise valkey_write_unavailable(
+            exc,
+            operation="login_session_check",
+            detail=_LOGIN_UNAVAILABLE_DETAIL,
+            alert=ALERT_LOGIN_SESSION_UNVERIFIABLE,
+            event="❌ Valkey cannot verify sessions; refusing to issue a token it would reject",
+            user_id=user_id,
+        ) from exc
+    return access_token, expires_in
+
+
 @router.post("/api/auth/login")
 @limiter.limit("5/minute")
 async def login(request: Request, body: LoginRequest) -> JSONResponse:  # noqa: ARG001
@@ -240,7 +268,7 @@ async def login(request: Request, body: LoginRequest) -> JSONResponse:  # noqa: 
             }
         )
 
-    access_token, expires_in = _create_access_token_fn(str(user["id"]), user["email"], issued_at=credential_issued_at)
+    access_token, expires_in = await _issue_access_token(str(user["id"]), user["email"], credential_issued_at)
     logger.info("✅ User logged in", user_id=str(user["id"]))
 
     return JSONResponse(
@@ -716,7 +744,7 @@ async def twofa_verify(request: Request, body: TwoFactorVerifyModel) -> JSONResp
     # Issue access token, stamped with the CHALLENGE's iat: the credential this
     # token derives from is the password proven at login, so a password change
     # after that moment must invalidate it too.
-    access_token, expires_in = _create_access_token_fn(user_id, email, issued_at=payload.get("iat"))
+    access_token, expires_in = await _issue_access_token(user_id, email, payload.get("iat"))
     logger.info("✅ 2FA verification successful", user_id=user_id)
     return JSONResponse(
         content={
@@ -807,7 +835,7 @@ async def twofa_recovery(request: Request, body: TwoFactorRecoveryModel) -> JSON
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Challenge expired or already used")
 
     # Issue access token, stamped with the CHALLENGE's iat (see twofa_verify).
-    access_token, expires_in = _create_access_token_fn(user_id, email, issued_at=payload.get("iat"))
+    access_token, expires_in = await _issue_access_token(user_id, email, payload.get("iat"))
     logger.info("✅ 2FA recovery code used", user_id=user_id, remaining_codes=len(remaining))
 
     content: dict[str, Any] = {

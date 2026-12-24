@@ -10,6 +10,7 @@ import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from valkey.exceptions import ConnectionError as ValkeyConnectionError
+from valkey.exceptions import OutOfMemoryError
 
 import api.login_throttle as throttle
 import api.routers.auth as auth_router
@@ -55,6 +56,11 @@ class FakeValkey:
         await asyncio.sleep(0)
         for key in keys:
             self.data.pop(key, None)
+
+    async def get(self, key: str) -> str | None:
+        """The revocation read sign-in makes before it hands out a token (``validate_token``)."""
+        await asyncio.sleep(0)
+        return self.data.get(key)
 
 
 @pytest.fixture
@@ -131,10 +137,16 @@ def test_other_accounts_are_unaffected(test_client: TestClient, mock_cur: AsyncM
 
 
 def test_valkey_down_fails_open_like_the_per_address_limiter(test_client: TestClient, mock_cur: AsyncMock, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The per-address limiter lives in process memory and never blocks sign-in on a store outage; neither does this."""
+    """The per-address limiter lives in process memory and never blocks sign-in on a store outage; neither does this.
+
+    A full noeviction Valkey rejects the throttle's writes but still answers the revocation reads every
+    request makes, so the token sign-in issues is usable and sign-in goes ahead. (With Valkey unreachable
+    altogether, no token could be used, and sign-in is a 503: tests/test_dependency_outage.py.)
+    """
     broken = MagicMock()
     for name in ("eval", "delete"):
-        setattr(broken, name, AsyncMock(side_effect=ValkeyConnectionError("down")))
+        setattr(broken, name, AsyncMock(side_effect=OutOfMemoryError("OOM command not allowed")))
+    broken.get = AsyncMock(return_value=None)
     monkeypatch.setattr(auth_router, "_valkey", broken)
     mock_cur.fetchone = AsyncMock(return_value=make_sample_user_row(hashed_password=_hash_password("right-password-1")))
     assert _login(test_client, "wrong").status_code == 401  # type: ignore[attr-defined]  # failure path still answers 401, not 500
