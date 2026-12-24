@@ -102,19 +102,8 @@ license-check: build
     uv run python scripts/check-license.py
     uv run pip-licenses --format=json | uv run python scripts/check_dependency_licenses.py
 
-# orjson advisories ignored 2026-12-14 (gm-catalog-api-td6f). 3.13.0 is the newest release, so
-# there is nothing to upgrade to, and groovemap-runtime still depends on it. The service no
-# longer calls it: snapshots and log records are serialized with stdlib json, and
-# tests/test_orjson_unused.py fails if either path, or any api/ module, goes back to orjson.
-#   PYSEC-2026-4404, -4406: out-of-bounds write in orjson.dumps (not called)
-#   PYSEC-2026-4403, -4405: key-cache collision and use-after-free in orjson.loads (not called)
-# Remove these ignores as soon as a fixed orjson release exists.
 audit:
-    uv run pip-audit \
-        --ignore-vuln PYSEC-2026-4403 \
-        --ignore-vuln PYSEC-2026-4404 \
-        --ignore-vuln PYSEC-2026-4405 \
-        --ignore-vuln PYSEC-2026-4406
+    uv run pip-audit
 
 prepare-private-wheels:
     bash scripts/prepare-runtime-wheel.sh

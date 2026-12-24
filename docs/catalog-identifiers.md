@@ -25,6 +25,11 @@ that mints nothing (`label_code`, `rights_society`, `asin`) is rejected with `40
 than answered with an empty result, so a caller learns the provider is not a lookup
 namespace instead of concluding their record is absent.
 
+`value` is everything after the provider, so it may contain `/`, sent either as `%2F` or as
+written. A value that is empty or has a `.` or `..` segment is refused with the `404` an
+unknown route gets. `GET /api/node/{node_id}` carries its `node_id` the same way, so a genre
+such as `Funk / Soul` resolves.
+
 The value is normalized with that namespace's declared rule before it is looked up, so a
 barcode typed with its grouping spaces and one typed without resolve to the same row:
 
@@ -51,8 +56,11 @@ curl "http://localhost:8004/api/lookup/barcode/5%20012394%20144777"
 # A catalogue number, in whatever case it was typed
 curl "http://localhost:8004/api/lookup/catalog_number/pb%2041447"
 
-# A run-out inscription (percent-encode any slash in the value)
+# A run-out inscription
 curl "http://localhost:8004/api/lookup/matrix/PB%2041447-A2%20UTOPIA%20MS"
+
+# A catalogue number with a slash in it
+curl "http://localhost:8004/api/lookup/catalog_number/ABC%20123%2F45"
 ```
 
 ```json
