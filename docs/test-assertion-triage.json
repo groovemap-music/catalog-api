@@ -281,14 +281,6 @@
     "reason": "Checks the private SSE result is delivered while no public cache write occurs."
   },
   {
-    "id": "tests/test_notifications.py::TestLogNotificationChannel.test_send_password_reset_does_not_raise",
-    "baseline_kind": "assertion_free",
-    "origin": "historical-44",
-    "disposition": "intentional",
-    "reason": "Intentional no-raise: the development log channel accepts a password-reset notification without a delivery backend; separate tests enforce log privacy.",
-    "current_kind": "assertion_free"
-  },
-  {
     "id": "tests/test_notifications.py::TestResendNotificationChannel.test_send_password_reset_swallows_api_error",
     "baseline_kind": "assertion_free",
     "origin": "historical-44",

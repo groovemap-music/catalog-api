@@ -6,41 +6,6 @@ import httpx
 import pytest
 
 
-class TestLogNotificationChannel:
-    """Tests for LogNotificationChannel."""
-
-    @pytest.mark.asyncio
-    async def test_send_password_reset_does_not_raise(self) -> None:
-        from api.notifications import LogNotificationChannel
-
-        channel = LogNotificationChannel()
-        await channel.send_password_reset("user@example.com", "https://example.com/reset?token=abc123")
-
-    @pytest.mark.asyncio
-    async def test_implements_notification_channel_protocol(self) -> None:
-        from api.notifications import LogNotificationChannel, NotificationChannel
-
-        channel = LogNotificationChannel()
-        assert isinstance(channel, NotificationChannel)
-
-    @pytest.mark.asyncio
-    async def test_send_password_reset_does_not_log_email(self) -> None:
-        """The fallback log channel must never bind the
-        recipient's email address into a structlog event (PII)."""
-        from structlog.testing import capture_logs
-
-        from api.notifications import LogNotificationChannel
-
-        channel = LogNotificationChannel()
-        with capture_logs() as captured:
-            await channel.send_password_reset("user@example.com", "https://example.com/reset?token=abc123")
-
-        assert captured
-        for entry in captured:
-            assert "email" not in entry
-            assert "user@example.com" not in str(entry.values())
-
-
 def _mock_async_client(mock_response: MagicMock) -> MagicMock:
     """Build a mock httpx.AsyncClient whose `.post()` returns `mock_response`."""
     mock_client = MagicMock()

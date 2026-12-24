@@ -299,6 +299,7 @@ async def get_me(
 
 
 _RESET_TOKEN_TTL_SECONDS = 900  # 15 min
+_RESET_EMAIL_UNAVAILABLE_DETAIL = "Password reset email is not available on this server; ask the server operator to reset your password"
 
 
 async def _process_reset_request(user: dict[str, Any] | None) -> None:
@@ -320,7 +321,7 @@ async def _process_reset_request(user: dict[str, Any] | None) -> None:
     (``password_reset_request_failed``) with the failing stage, so it can be
     alerted on (gm-catalog-api-yf7b).
     """
-    if not user or _valkey is None or _config is None:
+    if not user or _valkey is None or _config is None or _notification_channel is None:
         return
     user_id = str(user["id"])
     stage = "store_reset_token"
@@ -334,9 +335,8 @@ async def _process_reset_request(user: dict[str, Any] | None) -> None:
         # Must be absolute: this link is emailed, and a mail client has no base
         # URL to resolve a relative href against.
         reset_url = f"{_config.app_base_url}/?reset_token={token}"
-        if _notification_channel:
-            stage = "send_reset_email"
-            await _notification_channel.send_password_reset(user["email"], reset_url)
+        stage = "send_reset_email"
+        await _notification_channel.send_password_reset(user["email"], reset_url)
     except Exception as exc:
         logger.error(
             "❌ Password reset request failed; user was told a link was sent but none will arrive",
@@ -438,6 +438,16 @@ async def reset_request(request: Request, body: ResetRequestModel, background_ta
     """Request a password reset. Same response whether email exists or not."""
     if _pool is None or _valkey is None or _config is None:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Service not ready")
+
+    if _notification_channel is None:
+        # No mail transport: nothing can be delivered, so do not mint a token or
+        # claim a link was sent. Decided before any account lookup, so the answer
+        # is identical for every email and reveals nothing about which exist.
+        logger.error(
+            "❌ Password reset requested but email is not configured (RESEND_API_KEY unset); nothing was sent",
+            alert="password_reset_email_unconfigured",
+        )
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=_RESET_EMAIL_UNAVAILABLE_DETAIL)
 
     async with _pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
         await execute_sql(cur, "SELECT id, email FROM users WHERE email = %s", (body.email,))

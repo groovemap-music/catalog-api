@@ -82,7 +82,7 @@ from api.import_cache import run_import_cache_watch
 from api.ledger_refresh import run_refresh_loop
 from api.limiter import default_rate_limit, limiter
 from api.neo4j_timeouts import install_neo4j_timeout_handler
-from api.notifications import LogNotificationChannel, ResendNotificationChannel
+from api.notifications import ResendNotificationChannel
 from api.queries.rarity_queries import run_rarity_membership_refresh
 from api.queries.search_queries import ALL_TYPES, background_searches, execute_search, search_pool_floor
 from api.reattach_trigger import run_trigger_loop
@@ -280,9 +280,19 @@ def _create_neo4j(config: ApiConfig) -> AsyncResilientNeo4jDriver | None:
     return driver
 
 
-def _notification_channel(config: ApiConfig) -> ResendNotificationChannel | LogNotificationChannel:
+def _notification_channel(config: ApiConfig) -> ResendNotificationChannel | None:
+    """Return the mail transport, or None when none is configured.
+
+    With no transport, password-reset email cannot be delivered, so the reset
+    endpoint says so instead of claiming a link was sent.
+    """
     if not config.resend_api_key:
-        return LogNotificationChannel()
+        logger.warning(
+            "⚠️ RESEND_API_KEY is not set: password-reset email is disabled and reset requests will be refused; "
+            "reset an administrator with catalog-admin-setup",
+            alert="password_reset_email_unconfigured",
+        )
+        return None
     return ResendNotificationChannel(
         api_key=config.resend_api_key,
         sender_email=config.resend_sender_email,
