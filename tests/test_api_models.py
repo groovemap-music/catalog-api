@@ -21,14 +21,17 @@ class TestRegisterRequest:
             RegisterRequest(email="not-an-email", password="securepassword")  # noqa: S106
 
     def test_short_password(self) -> None:
-        """Test that short password raises ValidationError (< 8 chars)."""
+        """Test that short password raises ValidationError (below the minimum)."""
         with pytest.raises(ValidationError):
             RegisterRequest(email="test@example.com", password="short")  # noqa: S106
 
     def test_minimum_password_length(self) -> None:
-        """Test that 8-character password is accepted."""
-        req = RegisterRequest(email="test@example.com", password="12345678")  # noqa: S106
-        assert req.password == "12345678"
+        """Test that a password of exactly the minimum length is accepted."""
+        from api.password_policy import MIN_PASSWORD_LENGTH
+
+        password = "x7Q" * (MIN_PASSWORD_LENGTH // 3)
+        req = RegisterRequest(email="test@example.com", password=password)
+        assert req.password == password
 
     def test_email_normalization(self) -> None:
         """Test that email is normalized to lowercase."""

@@ -23,6 +23,7 @@ import psycopg
 from common.config import get_secret, parse_postgres_host_port
 
 from api.auth import _hash_password
+from api.password_policy import check_new_password
 
 
 def _build_conninfo() -> str:
@@ -38,8 +39,7 @@ def _build_conninfo() -> str:
 
 def add_admin(conninfo: str, email: str, password: str) -> None:
     """Insert or promote an admin account in the users table."""
-    if len(password) < 8:
-        raise ValueError("Password must be at least 8 characters")
+    check_new_password(password, email)
     hashed = _hash_password(password)
 
     upsert_sql = """
@@ -84,7 +84,7 @@ def _resolve_password() -> str:
     interactive getpass prompt (never echoed, never in argv or history)
     covers everything else.
     """
-    return get_secret("ADMIN_PASSWORD") or getpass.getpass("Admin password (min 8 chars): ")
+    return get_secret("ADMIN_PASSWORD") or getpass.getpass("Admin password (min 12 chars): ")
 
 
 def main() -> None:
@@ -109,8 +109,10 @@ def main() -> None:
         return
 
     password = _resolve_password()
-    if len(password) < 8:
-        print("❌ Password must be at least 8 characters.")
+    try:
+        check_new_password(password, args.email)
+    except ValueError as exc:
+        print(f"❌ {exc}.")
         sys.exit(1)
 
     add_admin(conninfo, args.email, password)

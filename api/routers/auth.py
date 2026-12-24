@@ -13,6 +13,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from psycopg.rows import dict_row
 from valkey.exceptions import ValkeyError
 
+from api import login_throttle
 from api.auth import (
     _DUMMY_HASH,
     _hash_password,
@@ -24,6 +25,7 @@ from api.auth import (
     generate_totp_secret,
     get_totp_encryption_key,
     hash_recovery_code,
+    rehash_if_outdated,
     verify_totp_code,
 )
 from api.config import ApiConfig
@@ -177,6 +179,10 @@ async def login(request: Request, body: LoginRequest) -> JSONResponse:  # noqa: 
     # can only see if `iat` predates the marker.
     credential_issued_at = int(datetime.now(UTC).timestamp())
 
+    # Per-account backoff, before any database or hashing work. Keyed on the submitted email, so an unknown
+    # account is answered exactly like a real one.
+    await login_throttle.reserve_attempt(_valkey, body.email)
+
     async with _pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
         await execute_sql(
             cur,
@@ -201,6 +207,9 @@ async def login(request: Request, body: LoginRequest) -> JSONResponse:  # noqa: 
             detail="Incorrect email or password",
             headers={"WWW-Authenticate": "Bearer"},
         )
+
+    await login_throttle.reset(_valkey, body.email)
+    await rehash_if_outdated(_pool, str(user["id"]), body.password, user["hashed_password"])
 
     # If TOTP 2FA is enabled, return a challenge instead of an access token
     if user.get("totp_enabled"):

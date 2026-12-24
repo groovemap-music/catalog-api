@@ -77,7 +77,7 @@ def test_build_conninfo_blank_port_falls_back(monkeypatch: pytest.MonkeyPatch) -
 # add_admin
 # --------------------------------------------------------------------------- #
 def test_add_admin_rejects_short_password() -> None:
-    with pytest.raises(ValueError, match="at least 8 characters"):
+    with pytest.raises(ValueError, match="at least 12 characters"):
         admin_setup.add_admin("conninfo", "admin@example.com", "short")
 
 
@@ -158,7 +158,7 @@ def test_main_short_password_from_env_exits(monkeypatch: pytest.MonkeyPatch, cap
     with pytest.raises(SystemExit) as exc:
         admin_setup.main()
     assert exc.value.code == 1
-    assert "at least 8 characters" in capsys.readouterr().out
+    assert "at least 12 characters" in capsys.readouterr().out
 
 
 def test_main_list_calls_list_admins(monkeypatch: pytest.MonkeyPatch) -> None:

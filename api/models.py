@@ -6,7 +6,9 @@ from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from common.identity import alias_sources, is_valid_alias_source
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
+
+from api.password_policy import MIN_PASSWORD_LENGTH, check_new_password
 
 
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
@@ -37,7 +39,11 @@ class RegisterRequest(BaseModel):
     """User registration request."""
 
     email: str = Field(json_schema_extra=_EMAIL_SCHEMA)
-    password: str = Field(min_length=8, max_length=MAX_PASSWORD_LENGTH, description="Password (minimum 8 characters)")
+    password: str = Field(
+        min_length=MIN_PASSWORD_LENGTH,
+        max_length=MAX_PASSWORD_LENGTH,
+        description=f"Password (minimum {MIN_PASSWORD_LENGTH} characters, not a common password)",
+    )
 
     @field_validator("email")
     @classmethod
@@ -46,6 +52,13 @@ class RegisterRequest(BaseModel):
         v = _normalize_email(v)
         if not _EMAIL_RE.match(v):
             raise ValueError("Invalid email address")
+        return v
+
+    @field_validator("password")
+    @classmethod
+    def validate_password(cls, v: str, info: ValidationInfo) -> str:
+        """Refuse a common password, or the account's own email."""
+        check_new_password(v, info.data.get("email"))
         return v
 
 
@@ -432,7 +445,18 @@ class ResetConfirmModel(BaseModel):
     """Request to confirm a password reset with a new password."""
 
     token: str = Field(max_length=MAX_TOKEN_LENGTH)
-    new_password: str = Field(min_length=8, max_length=MAX_PASSWORD_LENGTH, description="New password (minimum 8 characters)")
+    new_password: str = Field(
+        min_length=MIN_PASSWORD_LENGTH,
+        max_length=MAX_PASSWORD_LENGTH,
+        description=f"New password (minimum {MIN_PASSWORD_LENGTH} characters, not a common password)",
+    )
+
+    @field_validator("new_password")
+    @classmethod
+    def validate_new_password(cls, v: str) -> str:
+        """Refuse a common password."""
+        check_new_password(v)
+        return v
 
 
 # --- Two-Factor Authentication Models ---
@@ -477,7 +501,18 @@ class ChangePasswordRequest(BaseModel):
     """Request to change password while authenticated."""
 
     current_password: str = Field(max_length=MAX_PASSWORD_LENGTH)
-    new_password: str = Field(min_length=8, max_length=MAX_PASSWORD_LENGTH, description="New password (minimum 8 characters)")
+    new_password: str = Field(
+        min_length=MIN_PASSWORD_LENGTH,
+        max_length=MAX_PASSWORD_LENGTH,
+        description=f"New password (minimum {MIN_PASSWORD_LENGTH} characters, not a common password)",
+    )
+
+    @field_validator("new_password")
+    @classmethod
+    def validate_new_password(cls, v: str) -> str:
+        """Refuse a common password."""
+        check_new_password(v)
+        return v
 
 
 class ChallengeResponse(BaseModel):

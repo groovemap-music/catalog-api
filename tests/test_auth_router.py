@@ -233,7 +233,7 @@ class TestResetConfirm:
         mock_valkey.getdel = AsyncMock(return_value=token_payload)
         response = test_client.post(
             "/api/auth/reset-confirm",
-            json={"token": "valid-token", "new_password": "newpassword123"},
+            json={"token": "valid-token", "new_password": "cobalt-heron-lantern-42"},
         )
         assert response.status_code == 200
         assert "reset" in response.json()["message"].lower()
@@ -247,7 +247,7 @@ class TestResetConfirm:
         mock_valkey.getdel = AsyncMock(return_value=None)
         response = test_client.post(
             "/api/auth/reset-confirm",
-            json={"token": "invalid-token", "new_password": "newpassword123"},
+            json={"token": "invalid-token", "new_password": "cobalt-heron-lantern-42"},
         )
         assert response.status_code == 400
 
@@ -273,7 +273,7 @@ class TestResetConfirm:
         mock_valkey.getdel = AsyncMock(return_value=token_payload)
         response = test_client.post(
             "/api/auth/reset-confirm",
-            json={"token": "valid-token", "new_password": "newpassword123"},
+            json={"token": "valid-token", "new_password": "cobalt-heron-lantern-42"},
         )
         assert response.status_code == 200
 
@@ -1678,7 +1678,7 @@ class TestChangePassword:
         mock_cur.fetchone = AsyncMock(return_value=make_sample_user_row())
         response = test_client.post(
             "/api/auth/change-password",
-            json={"current_password": "testpassword", "new_password": "newpassword123"},
+            json={"current_password": "testpassword", "new_password": "cobalt-heron-lantern-42"},
             headers=auth_headers,
         )
         assert response.status_code == 200
@@ -1699,7 +1699,7 @@ class TestChangePassword:
         mock_cur.fetchone = AsyncMock(return_value=make_sample_user_row())
         response = test_client.post(
             "/api/auth/change-password",
-            json={"current_password": "testpassword", "new_password": "newpassword123"},
+            json={"current_password": "testpassword", "new_password": "cobalt-heron-lantern-42"},
             headers=auth_headers,
         )
         assert response.status_code == 200
@@ -1721,7 +1721,7 @@ class TestChangePassword:
         mock_cur.fetchone = AsyncMock(return_value=make_sample_user_row())
         response = test_client.post(
             "/api/auth/change-password",
-            json={"current_password": "wrongpassword", "new_password": "newpassword123"},
+            json={"current_password": "wrongpassword", "new_password": "cobalt-heron-lantern-42"},
             headers=auth_headers,
         )
         assert response.status_code == 401
@@ -1732,7 +1732,7 @@ class TestChangePassword:
         test_client: TestClient,
         auth_headers: dict[str, str],
     ) -> None:
-        """New password shorter than 8 characters returns 422 (validation error)."""
+        """New password shorter than the minimum returns 422 (validation error)."""
         response = test_client.post(
             "/api/auth/change-password",
             json={"current_password": "testpassword", "new_password": "short"},
@@ -1747,7 +1747,7 @@ class TestChangePassword:
         """No auth token returns 401."""
         response = test_client.post(
             "/api/auth/change-password",
-            json={"current_password": "testpassword", "new_password": "newpassword123"},
+            json={"current_password": "testpassword", "new_password": "cobalt-heron-lantern-42"},
         )
         assert response.status_code == 401
 
@@ -1761,7 +1761,7 @@ class TestChangePassword:
         mock_cur.fetchone = AsyncMock(return_value=None)
         response = test_client.post(
             "/api/auth/change-password",
-            json={"current_password": "testpassword", "new_password": "newpassword123"},
+            json={"current_password": "testpassword", "new_password": "cobalt-heron-lantern-42"},
             headers=auth_headers,
         )
         assert response.status_code == 404

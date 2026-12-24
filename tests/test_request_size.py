@@ -32,7 +32,7 @@ class TestFieldLimits:
     """The scenarios from the finding: each is a 422 before the database or the password hash is touched."""
 
     def test_over_long_email_is_refused_not_a_500(self, test_client: TestClient, mock_pool: MagicMock) -> None:
-        response = test_client.post("/api/auth/register", json={"email": _long_email(300), "password": "password123"})
+        response = test_client.post("/api/auth/register", json={"email": _long_email(300), "password": "cobalt heron lantern 42"})
         assert response.status_code == 422
         assert response.json()["detail"][0]["loc"] == ["body", "email"]
         mock_pool.connection.assert_not_called()
@@ -59,7 +59,7 @@ class TestFieldLimits:
     def test_email_is_measured_after_lower_casing(self) -> None:
         # "İ".lower() is two characters, so 255 characters as sent no longer fit the column.
         with pytest.raises(ValidationError):
-            RegisterRequest(email="İ" + _long_email(254), password="password123")  # noqa: S106
+            RegisterRequest(email="İ" + _long_email(254), password="cobalt heron lantern 42")  # noqa: S106
 
     @pytest.mark.parametrize(
         "context",

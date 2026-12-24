@@ -115,6 +115,8 @@ def mock_valkey() -> AsyncMock:
     # The NLQ daily budget counter (api/nlq/budget.py): the first query of the day.
     valkey.incr = AsyncMock(return_value=1)
     valkey.delete = AsyncMock()
+    # The per-account login throttle (api/login_throttle.py): not locked, first attempt.
+    valkey.eval = AsyncMock(return_value=[0, 1])
     valkey.aclose = AsyncMock()
     return valkey
 
@@ -313,6 +315,16 @@ def test_client(
     api_module._neo4j = original_neo4j
     api_module._running_syncs.clear()
     app.router.lifespan_context = original_lifespan
+
+
+@pytest.fixture(autouse=True)
+def fast_password_hashing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Hash new passwords at a token cost so the suite stays fast.
+
+    Test-only: production uses ``api.auth.PBKDF2_ITERATIONS`` (600,000) and has no setting that lowers it.
+    Verification reads the cost from the stored hash, so hashes of any cost still verify.
+    """
+    monkeypatch.setattr("api.auth._HASH_ITERATIONS", 1_000)
 
 
 @pytest.fixture(autouse=True)

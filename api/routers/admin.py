@@ -16,9 +16,10 @@ from fastapi.responses import JSONResponse
 from psycopg.rows import dict_row
 from pydantic import AwareDatetime
 
+from api import login_throttle
 from api.admin_auth import create_admin_token, verify_admin_password
 from api.audit_log import record_audit_entry
-from api.auth import _DUMMY_HASH, _verify_password
+from api.auth import _DUMMY_HASH, _verify_password, rehash_if_outdated
 from api.catalog_contract import (
     DATA_TYPES,
     MUSICBRAINZ_DATA_TYPES,
@@ -110,6 +111,8 @@ async def admin_login(request: Request, body: AdminLoginRequest) -> JSONResponse
     if _pool is None or _config is None:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Service not ready")
 
+    await login_throttle.reserve_attempt(_valkey, body.email)
+
     async with _pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
         await cur.execute(
             "SELECT id, email, hashed_password, is_active, is_admin, totp_enabled FROM users WHERE email = %s",
@@ -127,6 +130,9 @@ async def admin_login(request: Request, body: AdminLoginRequest) -> JSONResponse
     if not password_ok or not admin["is_active"]:
         await record_audit_entry(pool=_pool, admin_id=str(admin["id"]), action="admin.login", target=body.email, details={"success": False})
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Incorrect email or password")
+
+    await login_throttle.reset(_valkey, body.email)
+    await rehash_if_outdated(_pool, str(admin["id"]), body.password, admin["hashed_password"])
 
     if not admin.get("is_admin"):
         await record_audit_entry(

@@ -95,13 +95,13 @@ def _seed_reset_token(store: fakeredis.FakeValkey) -> None:
 
 
 def _reset_confirm(client: TestClient) -> Any:
-    return client.post("/api/auth/reset-confirm", json={"token": _RESET_TOKEN, "new_password": "newpassword123"})
+    return client.post("/api/auth/reset-confirm", json={"token": _RESET_TOKEN, "new_password": "cobalt-heron-lantern-42"})
 
 
 def _change_password(client: TestClient, headers: dict[str, str]) -> Any:
     return client.post(
         "/api/auth/change-password",
-        json={"current_password": "testpassword", "new_password": "newpassword123"},
+        json={"current_password": "testpassword", "new_password": "cobalt-heron-lantern-42"},
         headers=headers,
     )
 
