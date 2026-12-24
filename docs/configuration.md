@@ -213,6 +213,7 @@ origin in production so password-reset links do not point at localhost.
 | --- | --- | --- |
 | `INSIGHTS_INTERNAL_SECRET` | unset | Shared secret for the internal Analytics router; unset fails closed |
 | `INSIGHTS_BASE_URL` | `http://insights:8008` | Base URL of the analytics-engine that `/api/insights/*` requests are proxied to; a trailing slash is ignored |
+| `REGISTRATION_ENABLED` | `false` | Allow `POST /api/auth/register` to create accounts; off answers `403` and creates nothing (see below) |
 | `RESEND_API_KEY` | unset | Transactional-email API key; without it password-reset email is off (see below) |
 | `RESEND_SENDER_EMAIL` | `noreply@groovemap.music` | Transactional-email sender |
 | `RESEND_SENDER_NAME` | `GrooveMap` | Transactional-email display name |
@@ -243,6 +244,13 @@ origin in production so password-reset links do not point at localhost.
 | `ERASURE_RETRY_INTERVAL` | `300` | How often the always-on erasure retry runs the Neo4j and Valkey steps an erasure still owes, in seconds (see `docs/identity-and-activity.md`, "Partial cross-store failure") |
 | `SIMILAR_ARTISTS_PRECOMPUTED_ENABLED` | `false` | Serve `/api/recommend/similar/artist/{id}` from the current release of the precomputed `artist_similar_artists` lists; the heuristic path serves whenever this is off or no list is usable (see `docs/similar-artists-precomputed.md`) |
 | `SIMILAR_ARTISTS_FUSION_ALPHA` | `0.8` | Weight on the embedding cosine in `alpha * cosine + (1 - alpha) * heuristic`; `1.0` ranks by the precomputed list alone. Must be within 0 and 1 |
+
+Registration is closed by default: with `REGISTRATION_ENABLED` unset or false,
+`POST /api/auth/register` answers `403` ("Registration is disabled on this server") and creates no
+account, because registration has no email verification and anyone who can reach the API would
+otherwise get an account. Create the first account with `catalog-admin-setup` (see the admin
+guide). Set `REGISTRATION_ENABLED=true` (`1`, `yes` and `on` also count) only for an install that
+should accept public sign-ups.
 
 Without `RESEND_API_KEY`, password-reset email is disabled: the API logs a startup warning
 (`password_reset_email_unconfigured`), and `POST /api/auth/reset-request` answers `503` for every

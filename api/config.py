@@ -98,6 +98,7 @@ class ApiConfig:
     encryption_master_key: str | None = field(default=None, repr=False)
     insights_internal_secret: str | None = field(default=None, repr=False)
     insights_base_url: str = DEFAULT_INSIGHTS_BASE_URL
+    registration_enabled: bool = False
     resend_api_key: str | None = field(default=None, repr=False)
     resend_sender_email: str = "noreply@groovemap.music"
     resend_sender_name: str = "GrooveMap"
@@ -189,6 +190,7 @@ class ApiConfig:
             encryption_master_key=get_secret("ENCRYPTION_MASTER_KEY") or None,
             insights_internal_secret=get_secret("INSIGHTS_INTERNAL_SECRET") or None,
             insights_base_url=(getenv("INSIGHTS_BASE_URL") or DEFAULT_INSIGHTS_BASE_URL).strip().rstrip("/"),
+            registration_enabled=_env_bool("REGISTRATION_ENABLED"),
             resend_api_key=get_secret("RESEND_API_KEY") or None,
             resend_sender_email=getenv("RESEND_SENDER_EMAIL", "noreply@groovemap.music"),
             resend_sender_name=getenv("RESEND_SENDER_NAME", "GrooveMap"),

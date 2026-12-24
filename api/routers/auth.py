@@ -102,6 +102,13 @@ async def _require_user(
 @limiter.limit("3/minute")
 async def register(request: Request, body: RegisterRequest) -> JSONResponse:  # noqa: ARG001
     """Register a new user account."""
+    if _config is not None and not _config.registration_enabled:
+        logger.info("📋 Registration refused: REGISTRATION_ENABLED is off")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Registration is disabled on this server",
+        )
+
     if _pool is None:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

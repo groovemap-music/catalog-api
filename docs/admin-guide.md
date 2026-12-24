@@ -35,6 +35,10 @@ Passwords must contain at least eight characters. Running the create command for
 email updates its password (and makes that account an administrator), which is the reset path
 when password-reset email is not configured (`RESEND_API_KEY` unset). The exact container invocation belongs in the deployment runbook.
 
+Self-service registration is off by default (`REGISTRATION_ENABLED=false`), so on a new install
+this command creates the first account; sign in with it, and the register endpoint stays closed
+until you set `REGISTRATION_ENABLED=true`.
+
 ## Authentication and audit
 
 All administrative endpoints except login require an administrator bearer token.
