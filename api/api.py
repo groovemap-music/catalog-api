@@ -11,6 +11,7 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from importlib.metadata import metadata
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -115,6 +116,10 @@ def source_url(revision: str | None) -> str:
 
 
 SOURCE_URL = source_url(os.environ.get("GROOVEMAP_SOURCE_REVISION"))
+
+# The installed distribution's Summary is pyproject's [project].description, so the
+# published API description has one source of truth and never drifts from the package.
+API_DESCRIPTION = metadata("groovemap-catalog-api")["Summary"]
 
 STARTUP_BANNER = r"""
          _        _                         _
@@ -606,8 +611,8 @@ _ROUTERS = (
 def _create_application() -> FastAPI:
     application = FastAPI(
         title="GrooveMap API",
-        version="0.1.0",
-        description="User authentication and Discogs OAuth integration for GrooveMap",
+        version=__version__,
+        description=API_DESCRIPTION,
         license_info={"name": "GNU Affero General Public License v3 only", "identifier": "AGPL-3.0-only"},
         openapi_external_docs={"description": "Corresponding source for this API revision", "url": SOURCE_URL},
         default_response_class=JSONResponse,
