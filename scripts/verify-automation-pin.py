@@ -101,9 +101,12 @@ def _reject_continuation(lines: list[str], index: int, where: str) -> None:
 
 
 def scan_workflows(directory: Path = WORKFLOWS) -> list[tuple[str, str]]:
-    """Return the sorted unique pins of every ``*.yml`` workflow, or raise PinError."""
+    """Return the sorted unique pins of every ``.yml``/``.yaml`` workflow, or raise PinError."""
     pins: set[tuple[str, str]] = set()
-    for path in sorted(directory.glob("*.yml")):
+    # GitHub loads both suffixes, so a pin in a .yaml file must be scanned and verified too.
+    for path in sorted(directory.iterdir()):
+        if path.suffix.lower() not in {".yml", ".yaml"} or not path.is_file():
+            continue
         pins.update(scan_workflow(path.read_text(encoding="utf-8"), path.name))
     return sorted(pins)
 
