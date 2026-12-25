@@ -65,14 +65,21 @@ CACHE_FAMILIES: Final[tuple[str, ...]] = (
 AUTH_FAMILIES: Final[tuple[str, ...]] = (
     "revoked:jti:",
     "password_changed:",
+    # Per-account failed-login throttle (api/login_throttle.py): evicting it would lift a lock.
+    "login_lock:",
+    "login_fail:",
     "reset:",
     "2fa_challenge:",
+    # The last accepted TOTP step (api/totp_replay.py): evicting it would let a used code be replayed.
+    "totp:last_step:",
     "snapshot:",
     "discogs:oauth:state:",
     "sync:",
     "import_cache:",
     "legacy-keys:",
     "genre-tree:",
+    # The NLQ daily spend counter (api/nlq/budget.py): evicting it would reset the day's spend to zero.
+    "nlq-budget:",
 )
 
 _REPORT_INTERVAL_S: Final = 60.0

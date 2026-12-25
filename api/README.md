@@ -110,6 +110,9 @@ DISCOGS_USER_AGENT="GrooveMap-catalog-api/1.0 +https://github.com/groovemap-musi
 # Required for TOTP 2FA. Without it, OAuth tokens are stored unencrypted and 2FA is disabled.
 ENCRYPTION_MASTER_KEY=your-base64-master-key-here
 
+# Optional — allow public sign-ups via POST /api/auth/register (default false: refused with 403; create the first account with catalog-admin-setup)
+# REGISTRATION_ENABLED=false
+
 # Optional — Resend email for password reset notifications (when not set, no email is sent; only a "reset link generated" log line is written and the link itself is never logged)
 # RESEND_API_KEY=your-resend-api-key
 # RESEND_SENDER_EMAIL=noreply@yourdomain.com
@@ -551,6 +554,15 @@ authentication. Verify and recovery complete a login instead: they take the shor
 | POST   | `/api/auth/2fa/recovery` | Challenge token | 5/min      | Use a recovery code to bypass 2FA    |
 | POST   | `/api/auth/2fa/disable`  | Yes             | —          | Disable 2FA for the account          |
 
+**Each code works once.** A code is accepted for the current 30-second step and one step either
+side, and every route that accepts one (verify, confirm, disable, admin login, account erasure)
+also requires its step to be newer than the last step accepted for that account. Sending the same
+code again, even with a new challenge token, or sending an older code after a newer one, gets the
+same "Invalid TOTP code" answer as a wrong code, and on verify and admin login it counts toward the
+lockout. The last accepted step is kept in the session Valkey (`totp:last_step:<user id>`, expiring
+after 120 s). With that Valkey unreachable no code is accepted: the route answers `503`. Recovery
+codes are one-time already.
+
 ### Discogs OAuth
 
 | Method | Path                           | Auth Required | Description                           |
@@ -831,8 +843,9 @@ else's copy is the same either way.
 First-party behavioural events, recommendation impression tracking, consent, and GDPR-style
 erasure and export, per [ADR 0010](https://github.com/groovemap-music/design/blob/main/docs/adr/0010-first-party-events-consent-and-deletion.md).
 See [Native identity and first-party activity](../docs/identity-and-activity.md) for the
-recorder's emission points (search, recommendations, sync), the erasure procedure and its
-cross-store failure reporting, and the export's NDJSON section order.
+recorder's emission points (search, recommendations, sync), the erasure procedure, how an
+erasure whose Neo4j or Valkey step failed stays open and is retried until it completes, and the
+export's NDJSON section order.
 
 | Method | Path                          | Auth Required                  | Description                                                      |
 | ------ | ----------------------------- | ------------------------------ | ---------------------------------------------------------------- |
@@ -841,6 +854,7 @@ cross-store failure reporting, and the export's NDJSON section order.
 | PUT    | `/api/user/consent/{purpose}` | JWT or `consent:write` token   | Grant or revoke consent for one purpose                          |
 | POST   | `/api/user/erasure`           | JWT only                       | Erase everything keyed to the caller, across every store         |
 | GET    | `/api/user/export`            | JWT only                       | Stream everything keyed to the caller as NDJSON                  |
+| POST   | `/api/admin/erasures/retry`   | Admin JWT                      | Run the Neo4j and Valkey steps incomplete erasures still owe, now |
 
 A delegated agent reports outcomes and reads consent with a scoped app token instead of a
 session, and the recorder sees the token owner's id — so the row is identical to one the
@@ -1145,7 +1159,21 @@ Natural language query interface for the knowledge graph. Translates plain Engli
 | ------ | ----------------------- | ------------- | ---------- | ---------------------------------------------- |
 | GET    | `/api/nlq/suggestions`  | No            | 100/min    | Dynamic suggested queries for the Ask pill    |
 | GET    | `/api/nlq/status`       | No            | —          | Check NLQ service availability                |
-| POST   | `/api/nlq/query`        | Optional      | 10/min     | Execute a natural language query (supports SSE streaming; personalized when a Bearer token is supplied) |
+| POST   | `/api/nlq/query`        | Yes, unless cached | 10/min per user, else per address | Execute a natural language query (supports SSE streaming; personalized when a Bearer token is supplied) |
+
+**Who may run a query.** A query that reaches the model spends the operator's model budget, so
+`/api/nlq/query` answers an anonymous caller only from the public answer cache. An anonymous query that
+is not cached gets `401` with `{"error": "Log in to ask a new question"}`; streaming clients get the
+same plain status before any event stream. Signed-in queries always run, and a signed-in answer that
+used only public catalog data (none of the collection tools) is written to the public cache for
+anonymous callers to read; an answer that read the caller's own collection never is. Every query that
+runs takes one place in the caller's own daily allowance (`NLQ_USER_DAILY_QUERY_LIMIT`, default 50
+per UTC day) and one in a global daily budget shared by all workers and replicas
+(`NLQ_DAILY_QUERY_LIMIT`, default 500 per UTC day). The allowance is checked first, so one account
+cannot spend everyone's day. Once either is spent, uncached queries get `429` with a `Retry-After`
+of the seconds until UTC midnight, while cached answers are still served. The rate limit
+(`NLQ_RATE_LIMIT`) is per signed-in user, else per client address. Every `limit` (and `search`'s
+`offset`) the model passes to a tool is clamped to the bounds of the matching REST route.
 
 **Query parameters for `/api/nlq/suggestions`:**
 
@@ -1660,6 +1688,10 @@ header: a missing or wrong header is `401`, and with the variable unset every ro
 | GET    | `/health` | 8004 | Health check on the main API server         |
 | GET    | `/health` | 8005 | Health check on the dedicated health server |
 
+Both report `healthy`, `degraded` (Neo4j or Valkey down, still HTTP 200) or `unhealthy` (PostgreSQL
+down, HTTP 503), with a reading per dependency. See
+[database resilience](../docs/database-resilience.md#health-and-observability).
+
 ## Development
 
 ### Running Locally
@@ -1728,7 +1760,9 @@ No endpoint or field is removed yet; all of the above remain readable and are st
 
 ## Security
 
-- **Passwords**: PBKDF2-SHA256 (100,000 iterations, random 32-byte salt)
+- **Passwords**: PBKDF2-SHA256 (600,000 iterations, random 32-byte salt). The cost is stored in the hash (`pbkdf2_sha256$<iterations>$<salt>$<key>`); a hash in the older `salt:key` format (100,000 iterations) still verifies and is upgraded in place at the next successful login, user or admin (compare-and-swap, so a concurrent password change is never overwritten).
+- **Password rules** (registration, reset, change, and the `catalog-admin-setup` CLI): at least 12 characters (NIST SP 800-63B asks for 8 with a second factor, 15 without; 2FA is optional here) and not on the common-password list in `api/data/common_passwords.txt` (first-party plain data, matched case-insensitively, also with trailing digits or symbols). No composition rules. Sign-in does not apply them, so existing accounts are unaffected.
+- **Per-account login throttle** (`/api/auth/login` and `/api/admin/auth/login`, `api/login_throttle.py`): attempts are counted atomically (one Valkey script: check the lock, count, set the next lock) before the password is checked, so a parallel burst cannot get past a lock that has not landed yet. The first 3 wrong passwords for an email cost nothing; each later one locks that email for 30 s, doubling to a 15 minute cap, answered `429` with `Retry-After`. Keyed on a hash of the submitted email, so an unknown account gets the same answers as a real one and no email is stored. A correct password clears it. State lives in Valkey (the `noeviction` instance, keys `login_fail:*` and `login_lock:*`), so it holds across workers and addresses. **If Valkey is unreachable the throttle fails open** (sign-in continues under the per-address limit, and a warning with `alert=login_throttle_unavailable` is logged at most once a minute). Trade-off: someone who knows an email can keep that account locked out; the lock is short and capped, and the per-address limit still applies to them. The per-address limit itself (slowapi) keeps its counters in each worker's memory, not Valkey.
 - **Constant-time auth**: Login and registration use constant-time comparison to prevent user enumeration via timing attacks
 - **Blind registration**: Duplicate email registration returns the same 201 response to prevent enumeration
 - **JWT revocation**: Logout blacklists the JWT's `jti` claim in Valkey with TTL matching the token expiry

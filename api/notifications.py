@@ -21,14 +21,6 @@ class NotificationChannel(Protocol):
         ...  # pragma: no cover
 
 
-class LogNotificationChannel:
-    """Notification channel that logs messages (development/MVP use)."""
-
-    async def send_password_reset(self, email: str, reset_url: str) -> None:  # noqa: ARG002  # email/reset_url unused in log channel
-        """Log a password reset link (email and URL intentionally not logged — PII)."""
-        logger.info("🔑 Password reset link generated")
-
-
 class ResendNotificationChannel:
     """Notification channel that sends emails via the Resend REST API.
 

@@ -66,7 +66,7 @@ dev = [
     "commitizen>=4.18.0",
     "cyclonedx-bom>=7.3.1",
     "fakeredis[valkey]>=2.37.1",
-    "groovemap-database-schema==0.7.0",
+    "groovemap-database-schema==0.16.1",
     "hypothesis>=6.167.1",
     "mypy>=2.3.1",
     "pip-audit>=2.10.1",
@@ -84,6 +84,26 @@ dev = [
 
 [tool.hatch.build.targets.wheel]
 packages = ["api"]
+
+# The sdist is an explicit list. Without one, hatchling packs everything under the project root
+# that .gitignore does not name, including local tool state that only .git/info/exclude hides.
+# `uv build` also builds the wheel from this sdist. scripts/check_sdist.py verifies the result.
+[tool.hatch.build.targets.sdist]
+only-include = [
+    "api",
+    "docs",
+    "tests",
+    "COMMERCIAL-LICENSING.md",
+    "CONTRIBUTING.md",
+    "LICENSE",
+    "NOTICE",
+    "README.md",
+    "THIRD_PARTY_NOTICES.md",
+    "pyproject.toml",
+    "uv.lock",
+]
+# Hidden files and folders that tools leave inside the listed directories. None are tracked there.
+exclude = [".*"]
 
 [tool.uv]
 exclude-newer = "7 days"

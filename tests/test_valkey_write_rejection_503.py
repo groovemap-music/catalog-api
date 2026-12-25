@@ -402,7 +402,7 @@ class TestSyncLockAndCooldown:
         auth_headers: dict[str, str],
         store: fakeredis.FakeValkey,
     ) -> None:
-        mock_cur.fetchone.return_value = None  # sync_history insert returned nothing -> 500
+        mock_cur.fetchone.side_effect = [{"linked": 1}, None]  # linked; sync_history insert returned nothing -> 500
 
         response = test_client.post("/api/sync", headers=auth_headers)
 

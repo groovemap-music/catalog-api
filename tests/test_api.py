@@ -54,16 +54,47 @@ class TestB64UrlHelpers:
 class TestPasswordHashing:
     """Tests for _hash_password and _verify_password."""
 
-    def test_hash_produces_colon_separated_hex(self) -> None:
+    def test_hash_records_scheme_cost_salt_and_key(self) -> None:
         from api.auth import _hash_password
 
         hashed = _hash_password("mypassword")
-        assert ":" in hashed
-        parts = hashed.split(":")
-        assert len(parts) == 2
-        # Both parts are hex strings
-        bytes.fromhex(parts[0])
-        bytes.fromhex(parts[1])
+        scheme, iterations, salt, key = hashed.split("$")
+        assert scheme == "pbkdf2_sha256"
+        assert int(iterations) == 1_000  # the suite's test-only cost (tests/conftest.py)
+        bytes.fromhex(salt)
+        bytes.fromhex(key)
+
+    def test_production_cost_meets_owasp_minimum(self) -> None:
+        import api.auth as auth
+
+        assert auth.PBKDF2_ITERATIONS >= 600_000
+
+    def test_legacy_hash_still_verifies_and_needs_rehash(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import hashlib
+        import os
+
+        import api.auth as auth
+        from api.auth import _needs_rehash, _verify_password
+
+        monkeypatch.setattr(auth, "_HASH_ITERATIONS", 150_000)  # above the legacy 100,000, as production is
+        salt = os.urandom(32)
+        legacy = salt.hex() + ":" + hashlib.pbkdf2_hmac("sha256", b"old-password-12", salt, 100_000).hex()
+        assert _verify_password("old-password-12", legacy) is True
+        assert _verify_password("nope", legacy) is False
+        assert _needs_rehash(legacy) is True
+
+    def test_current_hash_does_not_need_rehash(self) -> None:
+        from api.auth import _hash_password, _needs_rehash
+
+        assert _needs_rehash(_hash_password("whatever-long-pw")) is False
+
+    def test_lower_cost_hash_needs_rehash(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import api.auth as auth
+
+        weak = auth._hash_password("pw-for-rehash-test")
+        monkeypatch.setattr(auth, "_HASH_ITERATIONS", 2_000)
+        assert auth._needs_rehash(weak) is True
+        assert auth._verify_password("pw-for-rehash-test", weak) is True
 
     def test_hash_is_different_each_time(self) -> None:
         from api.auth import _hash_password
@@ -203,11 +234,63 @@ class TestRegisterEndpoint:
 
         response = test_client.post(
             "/api/auth/register",
-            json={"email": TEST_USER_EMAIL, "password": "Password123!"},
+            json={"email": TEST_USER_EMAIL, "password": "Cobalt-Heron-Lantern-42"},
         )
         assert response.status_code == 201
         data = response.json()
         assert data["message"] == "Registration processed"
+
+    def test_register_disabled_refuses_and_creates_nothing(
+        self,
+        test_client: TestClient,
+        mock_cur: AsyncMock,
+        test_api_config: ApiConfig,
+    ) -> None:
+        """REGISTRATION_ENABLED off: 403, a clear message, and no INSERT is attempted."""
+        import dataclasses
+
+        import api.routers.auth as auth_router
+
+        original = auth_router._config
+        auth_router._config = dataclasses.replace(test_api_config, registration_enabled=False)
+        try:
+            mock_cur.execute.reset_mock()
+            response = test_client.post(
+                "/api/auth/register",
+                json={"email": TEST_USER_EMAIL, "password": "Cobalt-Heron-Lantern-42"},
+            )
+        finally:
+            auth_router._config = original
+        assert response.status_code == 403
+        assert response.json()["detail"] == "Registration is disabled on this server"
+        mock_cur.execute.assert_not_called()
+
+    def test_register_refused_when_api_not_configured(self, test_client: TestClient, mock_cur: AsyncMock) -> None:
+        """No config loaded must fail closed (503), never fall through to creating an account."""
+        import api.routers.auth as auth_router
+
+        original = auth_router._config
+        auth_router._config = None
+        try:
+            mock_cur.execute.reset_mock()
+            response = test_client.post(
+                "/api/auth/register",
+                json={"email": TEST_USER_EMAIL, "password": "Cobalt-Heron-Lantern-42"},
+            )
+        finally:
+            auth_router._config = original
+        assert response.status_code == 503
+        assert response.json()["detail"] == "Service not ready"
+        mock_cur.execute.assert_not_called()
+
+    def test_registration_is_off_by_default(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """An unset REGISTRATION_ENABLED means closed; the dataclass default is closed too."""
+        from api.config import _env_bool
+
+        monkeypatch.delenv("REGISTRATION_ENABLED", raising=False)
+        assert _env_bool("REGISTRATION_ENABLED") is False
+        monkeypatch.setenv("REGISTRATION_ENABLED", "true")
+        assert _env_bool("REGISTRATION_ENABLED") is True
 
     def test_register_duplicate_email_returns_201_for_anti_enumeration(
         self,
@@ -218,7 +301,7 @@ class TestRegisterEndpoint:
 
         response = test_client.post(
             "/api/auth/register",
-            json={"email": "dup@example.com", "password": "Password123!"},
+            json={"email": "dup@example.com", "password": "Cobalt-Heron-Lantern-42"},
         )
         assert response.status_code == 201
         assert response.json()["message"] == "Registration processed"
@@ -232,7 +315,7 @@ class TestRegisterEndpoint:
 
         response = test_client.post(
             "/api/auth/register",
-            json={"email": "new@example.com", "password": "Password123!"},
+            json={"email": "new@example.com", "password": "Cobalt-Heron-Lantern-42"},
         )
         assert response.status_code == 500
 
@@ -279,7 +362,7 @@ class TestRegisterEndpoint:
 
         response = test_client.post(
             "/api/auth/register",
-            json={"email": "none@example.com", "password": "Password123!"},
+            json={"email": "none@example.com", "password": "Cobalt-Heron-Lantern-42"},
         )
         assert response.status_code == 500
 
@@ -302,7 +385,7 @@ class TestRegisterEndpoint:
         with capture_logs() as captured:
             response = test_client.post(
                 "/api/auth/register",
-                json={"email": TEST_USER_EMAIL, "password": "Password123!"},
+                json={"email": TEST_USER_EMAIL, "password": "Cobalt-Heron-Lantern-42"},
             )
         assert response.status_code == 201
 
@@ -1282,7 +1365,7 @@ class TestBlindRegistration:
 
     def test_duplicate_email_returns_201_not_409(self, test_client: TestClient, mock_cur: AsyncMock) -> None:
         mock_cur.execute.side_effect = Exception("unique constraint violation")
-        response = test_client.post("/api/auth/register", json={"email": "dup@example.com", "password": "Password123!"})
+        response = test_client.post("/api/auth/register", json={"email": "dup@example.com", "password": "Cobalt-Heron-Lantern-42"})
         assert response.status_code == 201
 
     def test_duplicate_and_success_return_same_body(self, test_client: TestClient, mock_cur: AsyncMock) -> None:
@@ -1291,11 +1374,11 @@ class TestBlindRegistration:
         # Success case
         mock_cur.execute.side_effect = None
         mock_cur.fetchone.return_value = {"id": TEST_USER_ID, "email": TEST_USER_EMAIL, "is_active": True, "created_at": datetime.now(UTC)}
-        r1 = test_client.post("/api/auth/register", json={"email": "a@b.com", "password": "Password123!"})
+        r1 = test_client.post("/api/auth/register", json={"email": "a@b.com", "password": "Cobalt-Heron-Lantern-42"})
 
         # Duplicate case
         mock_cur.execute.side_effect = Exception("duplicate key value violates unique constraint")
-        r2 = test_client.post("/api/auth/register", json={"email": "a@b.com", "password": "Password123!"})
+        r2 = test_client.post("/api/auth/register", json={"email": "a@b.com", "password": "Cobalt-Heron-Lantern-42"})
 
         assert r1.status_code == r2.status_code == 201
         assert r1.json() == r2.json()
@@ -1304,7 +1387,7 @@ class TestBlindRegistration:
         from datetime import UTC, datetime
 
         mock_cur.fetchone.return_value = {"id": TEST_USER_ID, "email": TEST_USER_EMAIL, "is_active": True, "created_at": datetime.now(UTC)}
-        response = test_client.post("/api/auth/register", json={"email": TEST_USER_EMAIL, "password": "Password123!"})
+        response = test_client.post("/api/auth/register", json={"email": TEST_USER_EMAIL, "password": "Cobalt-Heron-Lantern-42"})
         data = response.json()
         assert "id" not in data
         assert "hashed_password" not in data
@@ -1455,6 +1538,40 @@ class TestLifespanShutdownClosesAnthropicClient:
 
         # Restore module globals lifespan mutated, so later tests in this
         # file see the fixture-provisioned state again.
+        api_module._pool = None
+        api_module._config = None
+        api_module._valkey = None
+        api_module._neo4j = None
+
+    @pytest.mark.asyncio
+    async def test_startup_fails_when_the_nlq_model_is_not_served(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from anthropic import NotFoundError
+
+        import api.api as api_module
+        from api.api import lifespan
+
+        monkeypatch.setenv("NLQ_ENABLED", "true")
+        monkeypatch.setenv("NLQ_API_KEY", "test-anthropic-key")
+        monkeypatch.setenv("NLQ_MODEL", "claude-sonnet-4-20250514")
+
+        mock_pool = MagicMock()
+        mock_pool.initialize = AsyncMock()
+        mock_anthropic_client = AsyncMock()
+        mock_anthropic_client.models.retrieve.side_effect = NotFoundError("model not found", response=MagicMock(status_code=404), body=None)
+
+        with (
+            patch("api.api.ApiConfig.from_env", return_value=self._make_config()),
+            patch("api.api.HealthServer"),
+            patch("api.api.AsyncPostgreSQLPool", return_value=mock_pool),
+            patch("api.api.reconcile_stale_sync_history", new_callable=AsyncMock),
+            patch("api.api.aiovalkey.from_url", new_callable=AsyncMock),
+            patch("api.api.AsyncResilientNeo4jDriver"),
+            patch("anthropic.AsyncAnthropic", return_value=mock_anthropic_client),
+            pytest.raises(RuntimeError, match="claude-sonnet-4-20250514"),
+        ):
+            async with lifespan(MagicMock()):
+                pass
+
         api_module._pool = None
         api_module._config = None
         api_module._valkey = None

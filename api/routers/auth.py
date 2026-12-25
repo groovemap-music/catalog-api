@@ -13,6 +13,8 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from psycopg.rows import dict_row
 from valkey.exceptions import ValkeyError
 
+from api import login_throttle
+from api.admin_auth import longest_token_lifetime_seconds
 from api.auth import (
     _DUMMY_HASH,
     _hash_password,
@@ -24,7 +26,7 @@ from api.auth import (
     generate_totp_secret,
     get_totp_encryption_key,
     hash_recovery_code,
-    verify_totp_code,
+    rehash_if_outdated,
 )
 from api.config import ApiConfig
 from api.dependencies import JwtKind, validate_token
@@ -41,7 +43,9 @@ from api.models import (
     TwoFactorSetupResponse,
     TwoFactorVerifyModel,
 )
-from api.valkey_errors import valkey_write_guard
+from api.totp_lockout import check_totp_code, reset_totp_failures
+from api.totp_replay import accept_totp_code, forget_totp_steps
+from api.valkey_errors import VALKEY_UNAVAILABLE_ERRORS, valkey_write_guard, valkey_write_unavailable
 from api.valkey_keys import REVOKED_FALLBACK_TTL_SECONDS, valkey_key
 
 
@@ -59,6 +63,8 @@ _config: ApiConfig | None = None
 _get_current_user_fn: Any = None
 _create_access_token_fn: Any = None
 _notification_channel: Any = None
+
+ALERT_LOGIN_SESSION_UNVERIFIABLE = "login_session_unverifiable"
 
 _security = HTTPBearer()
 
@@ -101,6 +107,16 @@ async def _require_user(
 @limiter.limit("3/minute")
 async def register(request: Request, body: RegisterRequest) -> JSONResponse:  # noqa: ARG001
     """Register a new user account."""
+    if _config is None:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Service not ready")
+
+    if not _config.registration_enabled:
+        logger.info("📋 Registration refused: REGISTRATION_ENABLED is off")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Registration is disabled on this server",
+        )
+
     if _pool is None:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -149,6 +165,32 @@ async def register(request: Request, body: RegisterRequest) -> JSONResponse:  # 
     )
 
 
+async def _issue_access_token(user_id: str, email: str, issued_at: int | None) -> tuple[str, int]:
+    """Mint an access token and prove it will be accepted before handing it out.
+
+    Every request checks a token's revocation state in Valkey (``validate_token``), and refuses when it
+    cannot. With Valkey unreachable, sign-in used to answer 200 with a token that every later request
+    rejected (gm-catalog-api-j33m). The new token now goes through the same check first: if Valkey cannot
+    answer, sign-in is a 503 and no token leaves; a token revoked in the meantime (a password change
+    committed during sign-in) is the 401 any request would get.
+    """
+    if _config is None:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Service not ready")
+    access_token, expires_in = _create_access_token_fn(user_id, email, issued_at=issued_at)
+    try:
+        await validate_token(access_token, _config.jwt_secret_key, _valkey)
+    except VALKEY_UNAVAILABLE_ERRORS as exc:
+        raise valkey_write_unavailable(
+            exc,
+            operation="login_session_check",
+            detail=_LOGIN_UNAVAILABLE_DETAIL,
+            alert=ALERT_LOGIN_SESSION_UNVERIFIABLE,
+            event="❌ Valkey cannot verify sessions; refusing to issue a token it would reject",
+            user_id=user_id,
+        ) from exc
+    return access_token, expires_in
+
+
 @router.post("/api/auth/login")
 @limiter.limit("5/minute")
 async def login(request: Request, body: LoginRequest) -> JSONResponse:  # noqa: ARG001
@@ -165,6 +207,10 @@ async def login(request: Request, body: LoginRequest) -> JSONResponse:  # noqa: 
     # must invalidate this login, which the `iat <= password_changed` predicate
     # can only see if `iat` predates the marker.
     credential_issued_at = int(datetime.now(UTC).timestamp())
+
+    # Per-account backoff, before any database or hashing work. Keyed on the submitted email, so an unknown
+    # account is answered exactly like a real one.
+    await login_throttle.reserve_attempt(_valkey, body.email)
 
     async with _pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
         await execute_sql(
@@ -190,6 +236,9 @@ async def login(request: Request, body: LoginRequest) -> JSONResponse:  # noqa: 
             detail="Incorrect email or password",
             headers={"WWW-Authenticate": "Bearer"},
         )
+
+    await login_throttle.reset(_valkey, body.email)
+    await rehash_if_outdated(_pool, str(user["id"]), body.password, user["hashed_password"])
 
     # If TOTP 2FA is enabled, return a challenge instead of an access token
     if user.get("totp_enabled"):
@@ -219,7 +268,7 @@ async def login(request: Request, body: LoginRequest) -> JSONResponse:  # noqa: 
             }
         )
 
-    access_token, expires_in = _create_access_token_fn(str(user["id"]), user["email"], issued_at=credential_issued_at)
+    access_token, expires_in = await _issue_access_token(str(user["id"]), user["email"], credential_issued_at)
     logger.info("✅ User logged in", user_id=str(user["id"]))
 
     return JSONResponse(
@@ -298,6 +347,7 @@ async def get_me(
 
 
 _RESET_TOKEN_TTL_SECONDS = 900  # 15 min
+_RESET_EMAIL_UNAVAILABLE_DETAIL = "Password reset email is not available on this server; ask the server operator to reset your password"
 
 
 async def _process_reset_request(user: dict[str, Any] | None) -> None:
@@ -319,7 +369,7 @@ async def _process_reset_request(user: dict[str, Any] | None) -> None:
     (``password_reset_request_failed``) with the failing stage, so it can be
     alerted on (gm-catalog-api-yf7b).
     """
-    if not user or _valkey is None or _config is None:
+    if not user or _valkey is None or _config is None or _notification_channel is None:
         return
     user_id = str(user["id"])
     stage = "store_reset_token"
@@ -333,9 +383,8 @@ async def _process_reset_request(user: dict[str, Any] | None) -> None:
         # Must be absolute: this link is emailed, and a mail client has no base
         # URL to resolve a relative href against.
         reset_url = f"{_config.app_base_url}/?reset_token={token}"
-        if _notification_channel:
-            stage = "send_reset_email"
-            await _notification_channel.send_password_reset(user["email"], reset_url)
+        stage = "send_reset_email"
+        await _notification_channel.send_password_reset(user["email"], reset_url)
     except Exception as exc:
         logger.error(
             "❌ Password reset request failed; user was told a link was sent but none will arrive",
@@ -360,7 +409,7 @@ async def _write_password_changed_marker(user_id: str) -> None:
     if _valkey is None or _config is None:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Service not ready")
     now_ts = int(datetime.now(UTC).timestamp())
-    await _valkey.setex(valkey_key(f"password_changed:{user_id}"), _config.jwt_expire_minutes * 60, str(now_ts))
+    await _valkey.setex(valkey_key(f"password_changed:{user_id}"), longest_token_lifetime_seconds(_config.jwt_expire_minutes), str(now_ts))
 
 
 async def _commit_password_change(user_id: str, hashed_password: str, *, operation: str, reset_token_key: str | None = None) -> None:
@@ -399,7 +448,7 @@ async def _commit_password_change(user_id: str, hashed_password: str, *, operati
                 (hashed_password, user_id),
             )
             # Bulk-revoke third-party app tokens too. password_changed:{user_id} only
-            # gates JWT validation and TTLs out after jwt_expire_minutes, so it can
+            # gates JWT validation and TTLs out after the longest token lifetime, so it can
             # never durably revoke app tokens (which carry no expiry by design) —
             # revoking the rows themselves is the only correct fix.
             await execute_sql(
@@ -437,6 +486,16 @@ async def reset_request(request: Request, body: ResetRequestModel, background_ta
     """Request a password reset. Same response whether email exists or not."""
     if _pool is None or _valkey is None or _config is None:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Service not ready")
+
+    if _notification_channel is None:
+        # No mail transport: nothing can be delivered, so do not mint a token or
+        # claim a link was sent. Decided before any account lookup, so the answer
+        # is identical for every email and reveals nothing about which exist.
+        logger.error(
+            "❌ Password reset requested but email is not configured (RESEND_API_KEY unset); nothing was sent",
+            alert="password_reset_email_unconfigured",
+        )
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=_RESET_EMAIL_UNAVAILABLE_DETAIL)
 
     async with _pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
         await execute_sql(cur, "SELECT id, email FROM users WHERE email = %s", (body.email,))
@@ -573,6 +632,11 @@ async def twofa_setup(
                 detail="2FA is already enabled — disable it first before setting up again",
             )
 
+    # A new secret starts a fresh step history. Without this, re-enabling within ~90 s of a disable
+    # would refuse the new secret's first code as "older" than the old secret's last one. Safe because
+    # the guarded UPDATE above only matched with 2FA off, so no live secret's codes are re-admitted.
+    await forget_totp_steps(_valkey, str(user_id))
+
     otpauth_uri = f"otpauth://totp/GrooveMap:{email}?secret={secret}&issuer=GrooveMap"
 
     logger.info("🔐 2FA setup initiated", user_id=user_id)
@@ -611,8 +675,9 @@ async def twofa_confirm(
     if not row or not row.get("totp_secret"):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="2FA not set up — call /api/auth/2fa/setup first")
 
+    # Accepting the code claims its time step (api/totp_replay.py): a replayed code is refused like a wrong one.
     secret = decrypt_totp_secret(row["totp_secret"], totp_key)
-    if not verify_totp_code(secret, body.code):
+    if not await accept_totp_code(_valkey, str(user_id), secret, body.code):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid TOTP code")
 
     # Enable TOTP — guarded on the EXACT secret whose code was just verified
@@ -663,95 +728,17 @@ async def twofa_verify(request: Request, body: TwoFactorVerifyModel) -> JSONResp
     user_id = payload["sub"]
     email = payload.get("email", "")
 
-    # The lockout GATE and the failed-attempt INCREMENT must be atomic with
-    # each other — not just internally consistent. Previously the lockout
-    # check read a plain SELECT (no lock held past that statement, per this
-    # repo's autocommit=True pool contract), so N concurrent requests could
-    # all read "not locked" before any of them committed the lock, each
-    # getting a free TOTP guess. `SELECT ... FOR UPDATE`
-    # inside an explicit transaction takes a row lock that concurrent verify
-    # attempts for the SAME user serialize on: the second request's SELECT
-    # blocks until the first request's transaction (lock check + increment)
-    # commits, so it always observes the POST-increment state.
-    configured = False
-    locked = False
-    encryption_missing = False
-    code_ok = False
-    failed_attempts: int | None = None
-    async with _pool.connection() as conn:
-        await conn.set_autocommit(False)
-        async with conn.transaction(), conn.cursor(row_factory=dict_row) as cur:
-            await execute_sql(
-                cur,
-                "SELECT totp_secret, totp_failed_attempts, totp_locked_until FROM users WHERE id = %s::uuid FOR UPDATE",
-                (user_id,),
-            )
-            user = await cur.fetchone()
-
-            if user and user.get("totp_secret"):
-                configured = True
-                locked_until = user.get("totp_locked_until")
-                if locked_until and locked_until.tzinfo is None:
-                    locked_until = locked_until.replace(tzinfo=UTC)
-                locked = bool(locked_until and locked_until > datetime.now(UTC))
-
-            totp_key = get_totp_encryption_key(_config.encryption_master_key) if configured and not locked else None
-            if configured and not locked and not totp_key:
-                encryption_missing = True
-
-            if totp_key:
-                secret = decrypt_totp_secret(user["totp_secret"], totp_key)
-                # NOTE: the challenge is intentionally NOT consumed until AFTER a
-                # successful verification (see success branch below). Consuming it
-                # here would burn the challenge on a single mistyped digit, forcing
-                # a full re-login for every typo.
-                code_ok = verify_totp_code(secret, body.code)
-                if not code_ok:
-                    # Derive the lock from the freshly-computed value in the SAME
-                    # statement, still holding the row lock taken above. When a
-                    # previous lock window has already elapsed (totp_locked_until
-                    # is set but in the past — the gate above let us through), the
-                    # counter resets so each post-expiry window starts fresh
-                    # instead of instantly re-locking at 5+1.
-                    lock_sql = """
-                        UPDATE users
-                        SET totp_failed_attempts = CASE
-                                WHEN totp_locked_until IS NOT NULL AND totp_locked_until <= NOW() THEN 1
-                                ELSE COALESCE(totp_failed_attempts, 0) + 1
-                            END,
-                            totp_locked_until = CASE
-                                WHEN (CASE
-                                        WHEN totp_locked_until IS NOT NULL AND totp_locked_until <= NOW() THEN 1
-                                        ELSE COALESCE(totp_failed_attempts, 0) + 1
-                                      END) >= 5
-                                    THEN NOW() + INTERVAL '15 minutes'
-                                WHEN totp_locked_until IS NOT NULL AND totp_locked_until <= NOW()
-                                    THEN NULL
-                                ELSE totp_locked_until
-                            END,
-                            updated_at = NOW()
-                        WHERE id = %s::uuid
-                        RETURNING totp_failed_attempts
-                    """
-                    await execute_sql(cur, lock_sql, (user_id,))
-                    updated = await cur.fetchone()
-                    failed_attempts = updated["totp_failed_attempts"] if updated else None
-        # Transaction commits here (releasing the row lock) before we raise —
-        # a locked-out or failed attempt must still be durably recorded even
-        # though the HTTP response is an error.
-
-    if not configured:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="2FA not configured")
-
-    if locked:
-        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Account temporarily locked due to failed 2FA attempts")
-
-    if encryption_missing:
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Encryption not configured")
-
-    if not code_ok:
-        logger.warning("⚠️ Failed 2FA attempt", user_id=user_id, attempts=failed_attempts)
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid TOTP code")
+    # The shared gate (api/totp_lockout.py) holds the row lock across the lockout
+    # check and the failed-attempt increment, and commits before we raise. The
+    # challenge is intentionally NOT consumed until AFTER a successful
+    # verification (below): consuming it first would burn the challenge on a
+    # single mistyped digit, forcing a full re-login for every typo. A correct
+    # code is also accepted only once: the gate claims its time step, so the same
+    # code sent with a second challenge token is refused like a wrong code.
+    check = await check_totp_code(_pool, _valkey, user_id, body.code, _config.encryption_master_key)
+    if check.failure_reason == "totp_invalid":
+        logger.warning("⚠️ Failed 2FA attempt", user_id=user_id, attempts=check.failed_attempts)
+    check.raise_for_failure()
 
     # Success — consume the challenge NOW (only after a correct code) to prevent
     # replay. getdel is atomic, so concurrent requests replaying the same valid
@@ -760,18 +747,12 @@ async def twofa_verify(request: Request, body: TwoFactorVerifyModel) -> JSONResp
     if not consumed:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Challenge expired or already used")
 
-    # Reset attempts
-    async with _pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
-        await execute_sql(
-            cur,
-            "UPDATE users SET totp_failed_attempts = 0, totp_locked_until = NULL, updated_at = NOW() WHERE id = %s::uuid",
-            (user_id,),
-        )
+    await reset_totp_failures(_pool, user_id)
 
     # Issue access token, stamped with the CHALLENGE's iat: the credential this
     # token derives from is the password proven at login, so a password change
     # after that moment must invalidate it too.
-    access_token, expires_in = _create_access_token_fn(user_id, email, issued_at=payload.get("iat"))
+    access_token, expires_in = await _issue_access_token(user_id, email, payload.get("iat"))
     logger.info("✅ 2FA verification successful", user_id=user_id)
     return JSONResponse(
         content={
@@ -862,7 +843,7 @@ async def twofa_recovery(request: Request, body: TwoFactorRecoveryModel) -> JSON
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Challenge expired or already used")
 
     # Issue access token, stamped with the CHALLENGE's iat (see twofa_verify).
-    access_token, expires_in = _create_access_token_fn(user_id, email, issued_at=payload.get("iat"))
+    access_token, expires_in = await _issue_access_token(user_id, email, payload.get("iat"))
     logger.info("✅ 2FA recovery code used", user_id=user_id, remaining_codes=len(remaining))
 
     content: dict[str, Any] = {
@@ -912,7 +893,7 @@ async def twofa_disable(
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Encryption not configured")
 
     secret = decrypt_totp_secret(user["totp_secret"], totp_key)
-    if not verify_totp_code(secret, body.code):
+    if not await accept_totp_code(_valkey, str(user_id), secret, body.code):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid TOTP code")
 
     # Clear all TOTP fields

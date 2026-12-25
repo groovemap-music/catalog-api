@@ -64,7 +64,6 @@ from api.auth import (
     token_revocation_reason,
 )
 from api.config import ApiConfig
-from api.notifications import LogNotificationChannel
 from api.snapshot_store import SnapshotQuotaExceededError, SnapshotStore
 from api.valkey_errors import ALERT_VALKEY_WRITE_REJECTED, VALKEY_UNAVAILABLE_ERRORS, valkey_write_guard
 from tests.conftest import _TEST_MASTER_KEY, TEST_USER_EMAIL, TEST_USER_ID
@@ -92,7 +91,7 @@ from tests.valkey_noeviction_services import (
 pytestmark = [pytest.mark.integration, pytest.mark.valkey_noeviction]
 
 _PASSWORD = "testpassword"
-_NEW_PASSWORD = "newpassword123"
+_NEW_PASSWORD = "cobalt-heron-lantern-42"
 _RESET_TOKEN = "real-reset-token-abc"
 _RESET_KEY = f"reset:{_RESET_TOKEN}"
 _MARKER_KEY = f"password_changed:{TEST_USER_ID}"
@@ -251,7 +250,7 @@ def wire(config: ApiConfig, pool: AsyncPostgreSQLPool, valkey: Any, monkeypatch:
             (auth_router, "_config", config),
             (auth_router, "_get_current_user_fn", api_module._get_current_user),
             (auth_router, "_create_access_token_fn", api_module._create_access_token),
-            (auth_router, "_notification_channel", LogNotificationChannel()),
+            (auth_router, "_notification_channel", AsyncMock()),
             (admin_router, "_pool", pool),
             (admin_router, "_valkey", client),
             (admin_router, "_config", config),

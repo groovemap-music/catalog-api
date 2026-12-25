@@ -135,7 +135,7 @@ async def test_suggestions_endpoint_cache_write_failure_still_returns_payload() 
 
 @pytest.mark.asyncio
 async def test_extract_user_id_returns_none_when_jwt_secret_is_none() -> None:
-    """When _jwt_secret is None, a valid-format Bearer token still yields user_id=None."""
+    """When _jwt_secret is None, a valid-format Bearer token still yields user_id=None (anonymous)."""
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
@@ -157,12 +157,10 @@ async def test_extract_user_id_returns_none_when_jwt_secret_is_none() -> None:
             json={"query": "test"},
             headers={"Authorization": "Bearer some.token.value"},
         )
-        assert response.status_code == 200
+        # user_id is None, so the uncached query is refused as anonymous and never reaches the engine
+        assert response.status_code == 401
 
-    # user_id should be None → context.user_id is None
-    call_args = mock_engine.run.call_args
-    ctx = call_args[0][1]
-    assert ctx.user_id is None
+    mock_engine.run.assert_not_called()
 
 
 def _sign_jwt(claims: dict, secret: str) -> str:

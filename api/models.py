@@ -2,43 +2,77 @@
 
 import re
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from common.identity import alias_sources, is_valid_alias_source
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
+
+from api.password_policy import MIN_PASSWORD_LENGTH, check_new_password
 
 
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+# Upper bounds on request strings. A value over its bound is a 422 naming the field.
+MAX_EMAIL_LENGTH = 255  # the width of users.email
+MAX_PASSWORD_LENGTH = 1024  # far above any password manager, small enough to hash and compare cheaply
+MAX_TOKEN_LENGTH = 4096  # reset tokens and 2FA challenge JWTs, which carry the email address
+MAX_RECOVERY_CODE_LENGTH = 128
+MAX_OBSERVATION_VALUE_LENGTH = 4096
+# Enforced by _normalize_email on the normalized address; stated here so the OpenAPI schema says it.
+_EMAIL_SCHEMA: dict[str, Any] = {"maxLength": MAX_EMAIL_LENGTH}
+
+
+def _normalize_email(v: str) -> str:
+    """Trim and lower-case an address, refusing one that users.email cannot hold.
+
+    Measured after normalizing, because lower-casing can lengthen a string, and before any pattern
+    match, so the pattern never runs over an unbounded value.
+    """
+    v = v.strip().lower()
+    if len(v) > MAX_EMAIL_LENGTH:
+        raise ValueError(f"Email address must be at most {MAX_EMAIL_LENGTH} characters")
+    return v
 
 
 class RegisterRequest(BaseModel):
     """User registration request."""
 
-    email: str
-    password: str = Field(min_length=8, description="Password (minimum 8 characters)")
+    email: str = Field(json_schema_extra=_EMAIL_SCHEMA)
+    password: str = Field(
+        min_length=MIN_PASSWORD_LENGTH,
+        max_length=MAX_PASSWORD_LENGTH,
+        description=f"Password (minimum {MIN_PASSWORD_LENGTH} characters, not a common password)",
+    )
 
     @field_validator("email")
     @classmethod
     def validate_email(cls, v: str) -> str:
         """Validate and normalize email address."""
-        v = v.strip().lower()
+        v = _normalize_email(v)
         if not _EMAIL_RE.match(v):
             raise ValueError("Invalid email address")
+        return v
+
+    @field_validator("password")
+    @classmethod
+    def validate_password(cls, v: str, info: ValidationInfo) -> str:
+        """Refuse a common password, or the account's own email."""
+        check_new_password(v, info.data.get("email"))
         return v
 
 
 class LoginRequest(BaseModel):
     """User login request."""
 
-    email: str
-    password: str
+    email: str = Field(json_schema_extra=_EMAIL_SCHEMA)
+    password: str = Field(max_length=MAX_PASSWORD_LENGTH)
 
     @field_validator("email")
     @classmethod
     def normalize_email(cls, v: str) -> str:
         """Normalize email address to lowercase."""
-        return v.strip().lower()
+        return _normalize_email(v)
 
 
 class LoginResponse(BaseModel):
@@ -369,13 +403,16 @@ class EnhancedRecommendationsResponse(BaseModel):
 
 
 class AdminLoginRequest(BaseModel):
-    email: str
-    password: str
+    email: str = Field(json_schema_extra=_EMAIL_SCHEMA)
+    password: str = Field(max_length=MAX_PASSWORD_LENGTH)
+    # Required when the admin has TOTP 2FA enabled: without it the login is refused
+    # with 401 and ``requires_2fa: true``, and no admin token is issued.
+    totp_code: str | None = Field(default=None, min_length=6, max_length=6, pattern=r"^\d{6}$")
 
     @field_validator("email")
     @classmethod
     def normalize_email(cls, v: str) -> str:
-        return v.strip().lower()
+        return _normalize_email(v)
 
 
 class AdminLoginResponse(BaseModel):
@@ -396,19 +433,30 @@ class AdminSessionResponse(BaseModel):
 class ResetRequestModel(BaseModel):
     """Request to initiate a password reset."""
 
-    email: str
+    email: str = Field(json_schema_extra=_EMAIL_SCHEMA)
 
     @field_validator("email")
     @classmethod
     def normalize_email(cls, v: str) -> str:
-        return v.strip().lower()
+        return _normalize_email(v)
 
 
 class ResetConfirmModel(BaseModel):
     """Request to confirm a password reset with a new password."""
 
-    token: str
-    new_password: str = Field(min_length=8, description="New password (minimum 8 characters)")
+    token: str = Field(max_length=MAX_TOKEN_LENGTH)
+    new_password: str = Field(
+        min_length=MIN_PASSWORD_LENGTH,
+        max_length=MAX_PASSWORD_LENGTH,
+        description=f"New password (minimum {MIN_PASSWORD_LENGTH} characters, not a common password)",
+    )
+
+    @field_validator("new_password")
+    @classmethod
+    def validate_new_password(cls, v: str) -> str:
+        """Refuse a common password."""
+        check_new_password(v)
+        return v
 
 
 # --- Two-Factor Authentication Models ---
@@ -431,29 +479,40 @@ class TwoFactorCodeModel(BaseModel):
 class TwoFactorVerifyModel(BaseModel):
     """Request to verify a TOTP code during login."""
 
-    challenge_token: str
+    challenge_token: str = Field(max_length=MAX_TOKEN_LENGTH)
     code: str = Field(min_length=6, max_length=6, pattern=r"^\d{6}$")
 
 
 class TwoFactorRecoveryModel(BaseModel):
     """Request to use a recovery code during login."""
 
-    challenge_token: str
-    code: str
+    challenge_token: str = Field(max_length=MAX_TOKEN_LENGTH)
+    code: str = Field(max_length=MAX_RECOVERY_CODE_LENGTH)
 
 
 class TwoFactorDisableModel(BaseModel):
     """Request to disable 2FA — requires current TOTP code and password."""
 
     code: str = Field(min_length=6, max_length=6, pattern=r"^\d{6}$")
-    password: str
+    password: str = Field(max_length=MAX_PASSWORD_LENGTH)
 
 
 class ChangePasswordRequest(BaseModel):
     """Request to change password while authenticated."""
 
-    current_password: str
-    new_password: str = Field(min_length=8, description="New password (minimum 8 characters)")
+    current_password: str = Field(max_length=MAX_PASSWORD_LENGTH)
+    new_password: str = Field(
+        min_length=MIN_PASSWORD_LENGTH,
+        max_length=MAX_PASSWORD_LENGTH,
+        description=f"New password (minimum {MIN_PASSWORD_LENGTH} characters, not a common password)",
+    )
+
+    @field_validator("new_password")
+    @classmethod
+    def validate_new_password(cls, v: str) -> str:
+        """Refuse a common password."""
+        check_new_password(v)
+        return v
 
 
 class ChallengeResponse(BaseModel):
@@ -470,7 +529,7 @@ class MintAppTokenRequest(BaseModel):
     """Request body for POST /api/user/app-tokens."""
 
     name: str = Field(min_length=1, max_length=255, description='Human label, e.g. "GRUVAX kiosk"')
-    scopes: list[str] = Field(min_length=1, description='Permission scopes, e.g. ["collection:read"]')
+    scopes: list[Annotated[str, Field(max_length=64)]] = Field(min_length=1, max_length=32, description='Permission scopes, e.g. ["collection:read"]')
 
 
 class MintAppTokenResponse(BaseModel):
@@ -968,8 +1027,8 @@ class CreateObservationRequest(BaseModel):
     """
 
     kind: str = Field(min_length=1, max_length=100, description='What is being observed, e.g. "matrix" or "grading"')
-    value: str = Field(min_length=1, description="The observed value, as the user recorded it")
-    source: str = Field(description=f"Who asserted it — one of: {', '.join(alias_sources())}")
+    value: str = Field(min_length=1, max_length=MAX_OBSERVATION_VALUE_LENGTH, description="The observed value, as the user recorded it")
+    source: str = Field(max_length=32, description=f"Who asserted it — one of: {', '.join(alias_sources())}")
     confidence: float | None = Field(default=None, ge=0.0, le=1.0, description="Optional confidence in the observation, 0-1")
     observed_at: datetime | None = Field(default=None, description="When it was observed; defaults to now")
 
@@ -1041,7 +1100,7 @@ class ActivityOutcomeRequest(BaseModel):
     `impression_outcome` payload requires both and names no other key.
     """
 
-    event_type: str = Field(description=f"One of: {', '.join(CLIENT_REPORTABLE_OUTCOMES)}")
+    event_type: str = Field(max_length=64, description=f"One of: {', '.join(CLIENT_REPORTABLE_OUTCOMES)}")
     impression_id: UUID = Field(description="The impression the outcome is reported against")
     item_id: UUID = Field(description="The native id of the item the impression showed")
 
@@ -1069,7 +1128,7 @@ class ErasureRequest(BaseModel):
     code as well when the account has 2FA enabled.
     """
 
-    password: str = Field(description="The caller's current password")
+    password: str = Field(max_length=MAX_PASSWORD_LENGTH, description="The caller's current password")
     code: str | None = Field(default=None, pattern=r"^\d{6}$", description="Current TOTP code, required when 2FA is enabled")
 
 

@@ -213,7 +213,8 @@ origin in production so password-reset links do not point at localhost.
 | --- | --- | --- |
 | `INSIGHTS_INTERNAL_SECRET` | unset | Shared secret for the internal Analytics router; unset fails closed |
 | `INSIGHTS_BASE_URL` | `http://insights:8008` | Base URL of the analytics-engine that `/api/insights/*` requests are proxied to; a trailing slash is ignored |
-| `RESEND_API_KEY` | unset | Optional transactional-email API key |
+| `REGISTRATION_ENABLED` | `false` | Allow `POST /api/auth/register` to create accounts; off answers `403` and creates nothing (see below) |
+| `RESEND_API_KEY` | unset | Transactional-email API key; without it password-reset email is off (see below) |
 | `RESEND_SENDER_EMAIL` | `noreply@groovemap.music` | Transactional-email sender |
 | `RESEND_SENDER_NAME` | `GrooveMap` | Transactional-email display name |
 | `EXTRACTOR_DISCOGS_HOST` | `EXTRACTOR_HOST` or `extractor-discogs` | Host of the Discogs producer's trigger and health endpoints |
@@ -240,8 +241,22 @@ origin in production so password-reset links do not point at localhost.
 | `GENRE_TREE_REFRESH_ENABLED` | `true` | Rebuild the stored `/api/genre-tree` in the background; off means the route answers 503 until a tree is stored by another replica |
 | `GENRE_TREE_REFRESH_INTERVAL` | `3600` | How often the refresh checks the genre counts (one 46-hit statement), in seconds |
 | `GENRE_TREE_MAX_AGE` | `86400` | Seconds after which the tree is rebuilt even when the counts did not change |
+| `ERASURE_RETRY_INTERVAL` | `300` | How often the always-on erasure retry runs the Neo4j and Valkey steps an erasure still owes, in seconds (see `docs/identity-and-activity.md`, "Partial cross-store failure") |
 | `SIMILAR_ARTISTS_PRECOMPUTED_ENABLED` | `false` | Serve `/api/recommend/similar/artist/{id}` from the current release of the precomputed `artist_similar_artists` lists; the heuristic path serves whenever this is off or no list is usable (see `docs/similar-artists-precomputed.md`) |
 | `SIMILAR_ARTISTS_FUSION_ALPHA` | `0.8` | Weight on the embedding cosine in `alpha * cosine + (1 - alpha) * heuristic`; `1.0` ranks by the precomputed list alone. Must be within 0 and 1 |
+
+Registration is closed by default: with `REGISTRATION_ENABLED` unset or false,
+`POST /api/auth/register` answers `403` ("Registration is disabled on this server") and creates no
+account, because registration has no email verification and anyone who can reach the API would
+otherwise get an account. Create the first account with `catalog-admin-setup` (see the admin
+guide). Set `REGISTRATION_ENABLED=true` (`1`, `yes` and `on` also count) only for an install that
+should accept public sign-ups.
+
+Without `RESEND_API_KEY`, password-reset email is disabled: the API logs a startup warning
+(`password_reset_email_unconfigured`), and `POST /api/auth/reset-request` answers `503` for every
+email address instead of claiming a link was sent. Reset an administrator's password with
+`catalog-admin-setup` (see the admin guide).
+
 
 The internal Analytics secret and RabbitMQ credentials support their corresponding `_FILE`
 forms. [`discogs-ingestion`](https://github.com/groovemap-music/discogs-ingestion) and
@@ -262,11 +277,13 @@ API does not schedule or coordinate ingestion.
 | `SNAPSHOT_MAX_PER_USER` | `50` | Maximum retained snapshots per user |
 | `NLQ_ENABLED` | `false` | Enable natural-language queries |
 | `NLQ_API_KEY` | unset | Provider key; `NLQ_API_KEY_FILE` is supported |
-| `NLQ_MODEL` | `claude-sonnet-4-20250514` | Provider model identifier |
+| `NLQ_MODEL` | `claude-sonnet-5-5` | Provider model identifier |
 | `NLQ_MAX_ITERATIONS` | `5` | Tool-loop limit |
 | `NLQ_MAX_QUERY_LENGTH` | `500` | Input length limit |
 | `NLQ_CACHE_TTL` | `3600` | NLQ cache lifetime in seconds |
-| `NLQ_RATE_LIMIT` | `10/minute` | Per-client rate limit |
+| `NLQ_RATE_LIMIT` | `10/minute` | Query rate limit per signed-in user, else per client address; an unparsable value keeps the default |
+| `NLQ_DAILY_QUERY_LIMIT` | `500` | Uncached queries that may reach the model per UTC day, across all workers and replicas (counted in Valkey); `0` turns the cap off, a malformed or negative value keeps the default |
+| `NLQ_USER_DAILY_QUERY_LIMIT` | `50` | Uncached queries one signed-in user may run per UTC day, checked before `NLQ_DAILY_QUERY_LIMIT` so one account cannot spend everyone's day; `0` turns it off, a malformed or negative value keeps the default |
 | `LOG_LEVEL` | `INFO` | API and server log level |
 | `ENVIRONMENT` | `development` | Deployment name written as the `environment` field of every log record |
 | `LOG_FILE` | `/logs/api.log` | Log file path; empty disables the file. An unwritable path falls back to console logging with one warning |
@@ -275,6 +292,11 @@ API does not schedule or coordinate ingestion.
 | `LOG_FILE_BACKUP_COUNT` | `5` | Number of rotated log file backups retained |
 | `FORWARDED_ALLOW_IPS` | `172.20.0.0/16` | Trusted proxy addresses for Uvicorn |
 | `GROOVEMAP_SOURCE_REVISION` | build revision | Exact source revision linked from OpenAPI metadata |
+
+When NLQ is enabled and has a key, startup asks the Anthropic Models API for `NLQ_MODEL`. The API
+refuses to start if the provider does not serve that id (retired or misspelled). If the check itself
+cannot run (network failure, provider outage, rejected key), it logs an error and startup continues.
+The same model and client serve the admin extraction-analysis AI prompt.
 
 See the [logging guide](logging-guide.md) for the API's logging behavior.
 
@@ -305,6 +327,33 @@ live traversal of the node's releases (17 s and 20.7 M db hits for Rock) when th
 `ExtractionCompletion` has no `maintained_at`, has a `stats_version` below 2, or the node has no
 series. Label trends have no stored series and always run live. The live traversal is the part the
 trends limit, the timeout and the concurrency gate exist for, and Valkey caches what it returns.
+
+## Request size limits
+
+A request too large for any route is refused before it is read into a model, for signed-in and
+anonymous callers alike. A value that is not a positive integer is ignored and the default stays.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MAX_REQUEST_BODY_BYTES` | `262144` (256 KiB) | Largest request body; a larger one, declared or chunked, is a `413` |
+| `MAX_RARITY_PAGE_BODY_BYTES` | `4194304` (4 MiB) | The same limit for the internal `rarity-scores/page` route, whose body carries catalog-wide counts |
+| `MAX_REQUEST_TARGET_BYTES` | `32768` (32 KiB) | Longest path plus query string; a longer one is a `414` |
+
+Within that, request body strings have their own bounds, and a value over one is a `422` naming the
+field:
+
+| Field | Longest |
+|---|---|
+| `email` (register, login, admin login, reset request) | 255 characters after trimming and lower-casing, the width of `users.email` |
+| `password`, `current_password`, `new_password` | 1024 characters |
+| Reset `token`, 2FA `challenge_token` | 4096 characters |
+| 2FA recovery `code` | 128 characters |
+| Observation `value` | 4096 characters (`kind` 100, `source` 32) |
+| NLQ `context.entity_id` / `context.entity_type` | 500 / 32 characters (`query` is `NLQ_MAX_QUERY_LENGTH`) |
+| App token `name`, `scopes` | 255 characters; 32 scopes of 64 characters |
+
+A password longer than 1024 characters that was set before this limit can no longer be used to sign
+in; the account owner sets a new one through the password reset.
 
 ## OpenTelemetry metrics and traces
 

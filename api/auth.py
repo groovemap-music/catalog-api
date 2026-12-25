@@ -6,16 +6,22 @@ import hmac
 import json
 import os
 import secrets
+import time
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pyotp
+import structlog
+from common.query_debug import execute_sql
 from cryptography.fernet import Fernet, InvalidToken
 from cryptography.hazmat.primitives import hashes as _hashes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF as _HKDF
 
 from api.valkey_keys import get_deny_with_legacy, valkey_key
+
+
+logger = structlog.get_logger(__name__)
 
 
 def b64url_encode(data: bytes) -> str:
@@ -39,7 +45,9 @@ def decode_token(token: str, secret: str) -> dict[str, Any]:
     header_b64, body_b64, sig_b64 = parts
     signing_input = f"{header_b64}.{body_b64}".encode("ascii")
     expected_sig = b64url_encode(hmac.new(secret.encode("utf-8"), signing_input, hashlib.sha256).digest())
-    if not hmac.compare_digest(sig_b64, expected_sig):
+    # Bytes, not str: compare_digest raises TypeError on a str holding non-ASCII characters, which
+    # a client controls through the Authorization header and which would surface as a 500.
+    if not hmac.compare_digest(sig_b64.encode("utf-8"), expected_sig.encode("ascii")):
         raise ValueError("Invalid token signature")
     payload: dict[str, Any] = json.loads(b64url_decode(body_b64))
     exp = payload.get("exp")
@@ -86,26 +94,77 @@ async def token_revocation_reason(payload: Mapping[str, Any], valkey: Any) -> st
     return None
 
 
+# OWASP Password Storage Cheat Sheet: PBKDF2-HMAC-SHA256 needs at least 600,000 iterations.
+PBKDF2_ITERATIONS = 600_000
+# The cost new hashes are made with. Production never changes it. The test suite lowers it (tests/conftest.py)
+# so hashing stays fast; verification reads the cost from the stored hash, so it works at any value.
+_HASH_ITERATIONS = PBKDF2_ITERATIONS
+# Hashes written before the cost was stored in the string: "<hex_salt>:<hex_key>" at 100,000 iterations.
+_LEGACY_ITERATIONS = 100_000
+_SCHEME = "pbkdf2_sha256"
+
+
 def _hash_password(password: str) -> str:
     """Hash a password using PBKDF2-SHA256 with a random salt.
 
-    Returns a string in format: <hex_salt>:<hex_key>
+    Returns ``pbkdf2_sha256$<iterations>$<hex_salt>$<hex_key>``; the cost travels with the hash so it
+    can be raised later and old hashes still verify.
     """
     salt = os.urandom(32)
-    key = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 100_000)
-    return salt.hex() + ":" + key.hex()
+    key = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, _HASH_ITERATIONS)
+    return f"{_SCHEME}${_HASH_ITERATIONS}${salt.hex()}${key.hex()}"
+
+
+def _parse_hash(hashed_password: str) -> tuple[int, bytes, bytes]:
+    """Split a stored hash into (iterations, salt, key); raises ValueError when it is not one."""
+    if hashed_password.startswith(_SCHEME + "$"):
+        _, iterations, salt_hex, key_hex = hashed_password.split("$", 3)
+        return int(iterations), bytes.fromhex(salt_hex), bytes.fromhex(key_hex)
+    salt_hex, key_hex = hashed_password.split(":", 1)
+    return _LEGACY_ITERATIONS, bytes.fromhex(salt_hex), bytes.fromhex(key_hex)
 
 
 def _verify_password(plain_password: str, hashed_password: str) -> bool:
-    """Verify a password against its PBKDF2-SHA256 hash."""
+    """Verify a password against its PBKDF2-SHA256 hash (current or legacy format)."""
     try:
-        salt_hex, key_hex = hashed_password.split(":", 1)
-        salt = bytes.fromhex(salt_hex)
-        expected_key = bytes.fromhex(key_hex)
-        actual_key = hashlib.pbkdf2_hmac("sha256", plain_password.encode("utf-8"), salt, 100_000)
+        iterations, salt, expected_key = _parse_hash(hashed_password)
+        if iterations < 1:
+            return False
+        actual_key = hashlib.pbkdf2_hmac("sha256", plain_password.encode("utf-8"), salt, iterations)
         return hmac.compare_digest(actual_key, expected_key)
     except ValueError, TypeError:
         return False
+
+
+def _needs_rehash(hashed_password: str) -> bool:
+    """True when the stored hash is weaker than what a new hash would get (older format or lower cost)."""
+    try:
+        iterations, _, _ = _parse_hash(hashed_password)
+    except ValueError, TypeError:
+        return False
+    return iterations < _HASH_ITERATIONS
+
+
+async def rehash_if_outdated(pool: Any, user_id: str, password: str, stored_hash: str) -> None:
+    """Upgrade a hash made with an older format or cost, now that the password is known to be right.
+
+    Used by both sign-in routes (user and admin). Compare-and-swap on the stored hash: a password change that
+    commits meanwhile is never overwritten. ``password_changed_at`` and the session-revocation marker are
+    untouched, because the password is the same. A failure is logged and ignored; the caller is signed in and
+    the upgrade happens next time.
+    """
+    if pool is None or not _needs_rehash(stored_hash):
+        return
+    try:
+        new_hash = _hash_password(password)
+        async with pool.connection() as conn, conn.cursor() as cur:
+            await execute_sql(
+                cur,
+                "UPDATE users SET hashed_password = %s WHERE id = %s::uuid AND hashed_password = %s",
+                (new_hash, user_id, stored_hash),
+            )
+    except Exception:
+        logger.warning("⚠️ Password hash upgrade failed; will retry at next sign-in", user_id=user_id)
 
 
 # Pre-computed dummy hash for timing attack protection in login
@@ -177,10 +236,32 @@ def decrypt_totp_secret(encrypted: str, key: str) -> str:
         raise ValueError(f"Failed to decrypt TOTP secret: {exc}") from exc
 
 
+TOTP_VALID_WINDOW = 1
+"""Clock-skew allowance, in time steps either side of the current one."""
+
+TOTP_INTERVAL_SECONDS = 30
+"""The RFC 6238 time step every authenticator app uses (pyotp's default)."""
+
+
+def match_totp_step(secret: str, code: str, *, for_time: float | None = None) -> int | None:
+    """Return the time step (RFC 6238 counter) ``code`` is valid for, or ``None`` when it matches none.
+
+    Checks the current step and ``TOTP_VALID_WINDOW`` steps either side, comparing in constant time.
+    Callers that ACCEPT a code must not stop here: a code stays valid for its whole window, so it must
+    also be claimed with :func:`api.totp_replay.accept_totp_code`, which refuses a step already used.
+    """
+    totp = pyotp.TOTP(secret, interval=TOTP_INTERVAL_SECONDS)
+    current = totp.timecode(time.time() if for_time is None else for_time)
+    matched: int | None = None
+    for step in range(current - TOTP_VALID_WINDOW, current + TOTP_VALID_WINDOW + 1):
+        if hmac.compare_digest(str(code), str(totp.generate_otp(step))):
+            matched = step
+    return matched
+
+
 def verify_totp_code(secret: str, code: str) -> bool:
-    """Verify a TOTP code against a secret. Accepts ±1 time window."""
-    totp = pyotp.TOTP(secret)
-    return totp.verify(code, valid_window=1)
+    """Whether ``code`` matches ``secret`` within the ±1 step window. Says nothing about reuse (see :func:`match_totp_step`)."""
+    return match_totp_step(secret, code) is not None
 
 
 def generate_recovery_codes() -> tuple[list[str], list[str]]:
@@ -209,7 +290,7 @@ def create_challenge_token(
 
     ``issued_at`` lets the caller stamp the token with the moment the password
     was READ rather than the moment the token was minted. Password verification
-    is deliberately slow (PBKDF2, 100k iterations), and a password change that
+    is deliberately slow (PBKDF2, 600k iterations), and a password change that
     commits inside that window must invalidate the credential derived from the
     old password — which only works if ``iat`` predates the change marker.
     """

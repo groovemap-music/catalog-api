@@ -2,6 +2,7 @@
 set -euo pipefail
 
 uv build --out-dir dist --clear
+uv run python scripts/check_sdist.py
 (
   cd dist
   shasum -a 256 ./*.whl ./*.tar.gz > SHA256SUMS

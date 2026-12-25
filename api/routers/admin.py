@@ -16,9 +16,10 @@ from fastapi.responses import JSONResponse
 from psycopg.rows import dict_row
 from pydantic import AwareDatetime
 
+from api import login_throttle
 from api.admin_auth import create_admin_token, verify_admin_password
 from api.audit_log import record_audit_entry
-from api.auth import _DUMMY_HASH, _verify_password
+from api.auth import _DUMMY_HASH, _verify_password, rehash_if_outdated
 from api.catalog_contract import (
     DATA_TYPES,
     MUSICBRAINZ_DATA_TYPES,
@@ -56,6 +57,7 @@ from api.queries.admin_queries import (
 from api.queries.identity_ledger_queries import LedgerNotRefreshed, get_ledger_density, get_ledger_work, get_ledger_works
 from api.queries.media_coverage_queries import DEFAULT_LIMIT, MAX_LIMIT, get_unmapped_media, known_providers
 from api.reattach import apply_with_audit, run_reattachment
+from api.totp_lockout import check_totp_code, reset_totp_failures
 from api.valkey_errors import valkey_write_guard
 from api.valkey_keys import REVOKED_FALLBACK_TTL_SECONDS, valkey_key
 
@@ -109,9 +111,11 @@ async def admin_login(request: Request, body: AdminLoginRequest) -> JSONResponse
     if _pool is None or _config is None:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Service not ready")
 
+    await login_throttle.reserve_attempt(_valkey, body.email)
+
     async with _pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
         await cur.execute(
-            "SELECT id, email, hashed_password, is_active, is_admin FROM users WHERE email = %s",
+            "SELECT id, email, hashed_password, is_active, is_admin, totp_enabled FROM users WHERE email = %s",
             (body.email,),
         )
         admin = await cur.fetchone()
@@ -127,11 +131,36 @@ async def admin_login(request: Request, body: AdminLoginRequest) -> JSONResponse
         await record_audit_entry(pool=_pool, admin_id=str(admin["id"]), action="admin.login", target=body.email, details={"success": False})
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Incorrect email or password")
 
+    await login_throttle.reset(_valkey, body.email)
+    await rehash_if_outdated(_pool, str(admin["id"]), body.password, admin["hashed_password"])
+
     if not admin.get("is_admin"):
         await record_audit_entry(
             pool=_pool, admin_id=str(admin["id"]), action="admin.login", target=body.email, details={"success": False, "reason": "not_admin"}
         )
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admin access required")
+
+    # An admin with TOTP 2FA enabled proves the second factor here, behind the same
+    # lockout as /api/auth/2fa/verify, before any admin token exists. There is no
+    # challenge round-trip: the console resends the credentials with the code.
+    if admin.get("totp_enabled"):
+        admin_id = str(admin["id"])
+        if body.totp_code is None:
+            await record_audit_entry(
+                pool=_pool, admin_id=admin_id, action="admin.login", target=body.email, details={"success": False, "reason": "totp_required"}
+            )
+            return JSONResponse(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                content={"detail": "Two-factor code required", "requires_2fa": True},
+            )
+        check = await check_totp_code(_pool, _valkey, admin_id, body.totp_code, _config.encryption_master_key)
+        if check.failure_reason is not None:
+            logger.warning("⚠️ Failed admin 2FA attempt", user_id=admin_id, reason=check.failure_reason, attempts=check.failed_attempts)
+            await record_audit_entry(
+                pool=_pool, admin_id=admin_id, action="admin.login", target=body.email, details={"success": False, "reason": check.failure_reason}
+            )
+            check.raise_for_failure()
+        await reset_totp_failures(_pool, admin_id)
 
     access_token, expires_in = create_admin_token(str(admin["id"]), admin["email"], _config.jwt_secret_key)
     logger.info("✅ Admin logged in", user_id=str(admin["id"]))

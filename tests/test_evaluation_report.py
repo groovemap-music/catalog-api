@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from api.evaluation import report as report_module
 from api.evaluation.baseline import BASELINE_VERSION
 from api.evaluation.report import (
     EXPECTED_METRICS_PATH,
@@ -110,10 +111,30 @@ def test_main_writes_a_report_and_prints_the_summary(tmp_path: Path, capsys: pyt
 
 
 def test_main_refreshes_the_snapshot_only_when_asked(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    before = EXPECTED_METRICS_PATH.read_bytes()
-    assert main(["--out", str(tmp_path)]) == 0
+    """``--update-expected`` writes where ``--expected`` points, so the test never touches the committed file."""
+    snapshot = tmp_path / "snapshot" / "expected-metrics.json"
+    assert main(["--out", str(tmp_path), "--expected", str(snapshot)]) == 0
     assert "snapshot" not in capsys.readouterr().out
+    assert not snapshot.exists()
 
+    assert main(["--out", str(tmp_path), "--expected", str(snapshot), "--update-expected"]) == 0
+    assert f"snapshot          {snapshot}" in capsys.readouterr().out
+    assert snapshot.read_bytes() == EXPECTED_METRICS_PATH.read_bytes(), (
+        "the baseline drifted from the committed snapshot; if intended, run `uv run python -m api.evaluation.report --update-expected` and commit it"
+    )
+
+
+def test_main_refreshes_the_committed_snapshot_by_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Without ``--expected``, ``--update-expected`` targets the committed golden file (writer stubbed here)."""
+    targets: list[Path] = []
+
+    def record(_report: dict, path: Path) -> Path:
+        targets.append(path)
+        return path
+
+    monkeypatch.setattr(report_module, "write_expected_metrics", record)
     assert main(["--out", str(tmp_path), "--update-expected"]) == 0
-    assert "snapshot" in capsys.readouterr().out
-    assert EXPECTED_METRICS_PATH.read_bytes() == before, "an unchanged baseline must rewrite identical bytes"
+    assert targets == [EXPECTED_METRICS_PATH]
+    assert str(EXPECTED_METRICS_PATH) in capsys.readouterr().out

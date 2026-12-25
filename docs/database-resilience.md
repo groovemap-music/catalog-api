@@ -60,7 +60,35 @@ unknown dependency result as successful.
 ## Health and observability
 
 `GET /health` is served on the application and dedicated health ports. It reports the API's own
-dependency state; it is not a fleet-level status page. Request, database, and cache timings are
+dependency state; it is not a fleet-level status page. A `dependencies` object gives each backing
+service a reading (`up`, `down` or `not_configured`, with `checked_at`, `latency_ms` and, when down,
+`error`: `timeout` or the error type, never its message). Each probe (`SELECT 1`, `RETURN 1`,
+`PING`) is bounded by a 2 s timeout, and readings are cached for 5 s and shared by concurrent
+callers, so health checks cannot pile load onto a struggling dependency. With a separate
+catalog-cache Valkey, it is reported as `valkey_cache`.
+
+| `status` | when | HTTP |
+|---|---|---|
+| `healthy` | every configured dependency answered | 200 |
+| `degraded` | PostgreSQL answered, Neo4j or Valkey did not | 200 |
+| `unhealthy` | PostgreSQL did not answer | 503 |
+| `starting` | the database pool is not open yet | 503 on the health port |
+
+`degraded` stays 200 on purpose. Deployment's compose healthcheck reads `:8005/health`, and the
+`operations-console`, `graph-explorer` and `analytics-engine` containers start only once `api` is
+`service_healthy`. Marking the API unhealthy for a graph or cache outage would hold those services back and restart nothing that
+could help. The status and the per-dependency detail still show the outage to the operations
+console and to anyone reading the body. Without PostgreSQL the API can serve nothing (sign-in,
+accounts, search and the catalog all read it), so that is `unhealthy`.
+
+A request that fails because a dependency is unreachable answers `503` with
+`{"detail": "A service this request needs is temporarily unavailable; please try again shortly"}`
+and `Retry-After: 30`, never the error text (`api/dependency_errors.py`). That covers Neo4j
+connection loss, Valkey being unreachable, timing out, full or read-only, and PostgreSQL connection
+loss or a pool that cannot connect. Other errors stay 500. Sign-in checks the new token against the
+same revocation lookup every request makes before returning it. With Valkey unreachable, sign-in
+is therefore a 503 and issues no token, instead of a 200 with a token that every later request
+rejects. Request, database, and cache timings are
 pushed as OpenTelemetry metrics (see the
 [configuration guide](configuration.md#opentelemetry-metrics-and-traces)); catalog-api keeps no
 metric history of its own. Administrative endpoints expose its sync, storage, and extraction

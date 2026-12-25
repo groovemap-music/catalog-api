@@ -7,12 +7,14 @@ import json
 import os
 import re
 import secrets
+import sys
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from importlib.metadata import metadata
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, cast
 
 import structlog
 import uvicorn
@@ -30,13 +32,15 @@ from common import (
     shutdown_telemetry,
     start_event_loop_monitor,
 )
+from common.health_server import HealthHandler
 from common.query_debug import execute_sql
 from fastapi import Depends, FastAPI, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from psycopg.errors import UndefinedTable
 from psycopg.rows import dict_row
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 
@@ -73,18 +77,21 @@ import api.routers.taste as _taste_router
 import api.routers.user as _user_router
 import api.syncer as _syncer
 from api import __version__
-from api.admin_auth import ADMIN_TOKEN_EXPIRE_MINUTES
+from api.admin_auth import longest_token_lifetime_seconds
 from api.auth import b64url_encode, decrypt_oauth_token, encrypt_oauth_token, get_oauth_encryption_key
 from api.config import ApiConfig
+from api.dependency_errors import install_dependency_unavailable_handler
+from api.dependency_health import STARTING, DependencyHealth, build_dependency_health, http_status_for, overall_status
 from api.genre_tree_store import run_refresh_loop as run_genre_tree_loop
 from api.import_cache import run_import_cache_watch
 from api.ledger_refresh import run_refresh_loop
 from api.limiter import default_rate_limit, limiter
 from api.neo4j_timeouts import install_neo4j_timeout_handler
-from api.notifications import LogNotificationChannel, ResendNotificationChannel
+from api.notifications import ResendNotificationChannel
 from api.queries.rarity_queries import run_rarity_membership_refresh
 from api.queries.search_queries import ALL_TYPES, background_searches, execute_search, search_pool_floor
 from api.reattach_trigger import run_trigger_loop
+from api.request_size import RequestSizeLimitMiddleware
 from api.services.discogs import (
     DISCOGS_AUTHORIZE_URL,
     VALKEY_OAUTH_STATE_TTL,
@@ -97,7 +104,7 @@ from api.services.discogs import (
 from api.syncer import reconcile_stale_sync_history
 from api.telemetry import instrument_valkey
 from api.valkey_errors import valkey_write_guard
-from api.valkey_keys import REVOKED_FALLBACK_TTL_SECONDS, configure_revocable_lifetime, prepare_legacy_keys, valkey_key
+from api.valkey_keys import configure_revocable_lifetime, prepare_legacy_keys, valkey_key
 from api.valkey_routing import route_valkey
 
 
@@ -115,6 +122,10 @@ def source_url(revision: str | None) -> str:
 
 SOURCE_URL = source_url(os.environ.get("GROOVEMAP_SOURCE_REVISION"))
 
+# The installed distribution's Summary is pyproject's [project].description, so the
+# published API description has one source of truth and never drifts from the package.
+API_DESCRIPTION = metadata("groovemap-catalog-api")["Summary"]
+
 STARTUP_BANNER = r"""
          _        _                         _
  __ __ _| |_ __ _| |___  __ _ ___ __ _ _ __(_)
@@ -129,6 +140,10 @@ _pool: AsyncPostgreSQLPool | None = None
 _config: ApiConfig | None = None
 _valkey: aiovalkey.Valkey | None = None
 _neo4j: AsyncResilientNeo4jDriver | None = None
+# Per-dependency health (api/dependency_health.py), built once the clients exist, and the event loop its probes
+# run on: the dedicated health server calls get_health_data() from its own thread.
+_dependency_health: DependencyHealth | None = None
+_loop: asyncio.AbstractEventLoop | None = None
 _running_syncs: dict[str, asyncio.Task[Any]] = {}
 _security = HTTPBearer()
 
@@ -136,21 +151,65 @@ _security = HTTPBearer()
 class OAuthVerifyRequest(BaseModel):
     """Request body for completing Discogs OAuth verification."""
 
-    state: str  # The state token (maps to valkey key for request token)
-    oauth_verifier: str  # Verification code from Discogs
+    state: str = Field(max_length=512)  # The state token (maps to valkey key for request token)
+    oauth_verifier: str = Field(max_length=256)  # Verification code from Discogs
 
 
 API_PORT = 8004
 API_HEALTH_PORT = 8005
 
 
-def get_health_data() -> dict[str, Any]:
-    """Return health status for the API service."""
-    return {
-        "status": "healthy" if _pool else "starting",
+def _health_payload(checker: DependencyHealth | None, readings: dict[str, Any]) -> dict[str, Any]:
+    if _pool is None:
+        health_status = STARTING
+    elif checker is None:
+        health_status = "healthy"
+    else:
+        health_status = overall_status(readings)
+    payload: dict[str, Any] = {
+        "status": health_status,
         "service": "api",
         "timestamp": datetime.now(UTC).isoformat(),
     }
+    if readings:
+        payload["dependencies"] = {name: reading.as_dict() for name, reading in sorted(readings.items())}
+    return payload
+
+
+def get_health_data() -> dict[str, Any]:
+    """Return health status for the API service, with a reading per dependency.
+
+    Called by the dedicated health server from its own thread, so the probes are handed to the service's
+    event loop (api/dependency_health.py bounds and caches them). See that module for how the readings
+    become ``healthy``, ``degraded`` or ``unhealthy``.
+    """
+    checker = _dependency_health
+    if checker is None or _pool is None:
+        return _health_payload(None, {})
+    readings = checker.refresh_from_thread(_loop) if _loop is not None else checker.readings()
+    return _health_payload(checker, readings)
+
+
+async def get_health_data_async() -> dict[str, Any]:
+    """:func:`get_health_data` for callers already on the event loop (the application's ``/health``)."""
+    checker = _dependency_health
+    if checker is None or _pool is None:
+        return _health_payload(None, {})
+    return _health_payload(checker, await checker.refresh())
+
+
+class _ApiHealthHandler(HealthHandler):
+    """The shared health handler, except that ``degraded`` answers 200 (api/dependency_health.py says why)."""
+
+    def do_GET(self) -> None:
+        if self.path != "/health":
+            super().do_GET()
+            return
+        health_data = cast("HealthServer", self.server).get_health_data()
+        self.send_response(http_status_for(str(health_data.get("status"))))
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(json.dumps(health_data).encode())
 
 
 def _create_access_token(user_id: str, email: str, issued_at: int | None = None) -> tuple[str, int]:
@@ -222,6 +281,24 @@ async def _prewarm_search_cache() -> None:
             logger.debug("⚠️ Search pre-warm failed", term=term)
 
 
+DEPLOYMENT_REPOSITORY_URL = "https://github.com/groovemap-music/deployment"
+
+
+class SchemaMissingError(RuntimeError):
+    """The database answered, but the schema this service reads has not been applied to it."""
+
+
+def _missing_schema_error(error: UndefinedTable) -> SchemaMissingError:
+    """One line naming the missing relation and where the schema comes from. Carries no connection detail."""
+    found = re.search(r'relation "([^"]+)" does not exist', str(error))
+    relation = f'relation "{found.group(1)}"' if found else "a required relation"
+    return SchemaMissingError(
+        f"the database schema is missing ({relation} does not exist): the service creates no tables. "
+        f"For a local database run `just dev-up`; otherwise run schema-init from the deployment repository "
+        f"({DEPLOYMENT_REPOSITORY_URL})"
+    )
+
+
 async def _create_pool(config: ApiConfig) -> AsyncPostgreSQLPool:
     host, port = parse_postgres_host_port(config.postgres_host)
     pool = AsyncPostgreSQLPool(
@@ -242,7 +319,11 @@ async def _create_pool(config: ApiConfig) -> AsyncPostgreSQLPool:
     )
     await pool.initialize()
     logger.info("💾 Database pool initialized", min_connections=pool.min_connections, max_connections=pool.max_connections)
-    await reconcile_stale_sync_history(pool)
+    try:
+        await reconcile_stale_sync_history(pool)
+    except UndefinedTable as error:
+        await pool.close()
+        raise _missing_schema_error(error) from error
     return pool
 
 
@@ -253,7 +334,7 @@ def _host_of(url: str) -> str:
 async def _create_valkey(config: ApiConfig) -> aiovalkey.Valkey:
     valkey = instrument_valkey(await aiovalkey.from_url(config.valkey_url, decode_responses=True))
     logger.info("✅ Valkey connected", host=_host_of(config.valkey_url))
-    configure_revocable_lifetime(max(config.jwt_expire_minutes * 60, ADMIN_TOKEN_EXPIRE_MINUTES * 60, REVOKED_FALLBACK_TTL_SECONDS))
+    configure_revocable_lifetime(longest_token_lifetime_seconds(config.jwt_expire_minutes))
     await prepare_legacy_keys(valkey)
     if not config.cache_valkey_url:
         return valkey
@@ -278,9 +359,19 @@ def _create_neo4j(config: ApiConfig) -> AsyncResilientNeo4jDriver | None:
     return driver
 
 
-def _notification_channel(config: ApiConfig) -> ResendNotificationChannel | LogNotificationChannel:
+def _notification_channel(config: ApiConfig) -> ResendNotificationChannel | None:
+    """Return the mail transport, or None when none is configured.
+
+    With no transport, password-reset email cannot be delivered, so the reset
+    endpoint says so instead of claiming a link was sent.
+    """
     if not config.resend_api_key:
-        return LogNotificationChannel()
+        logger.warning(
+            "⚠️ RESEND_API_KEY is not set: password-reset email is disabled and reset requests will be refused; "
+            "reset an administrator with catalog-admin-setup",
+            alert="password_reset_email_unconfigured",
+        )
+        return None
     return ResendNotificationChannel(
         api_key=config.resend_api_key,
         sender_email=config.resend_sender_email,
@@ -378,14 +469,17 @@ class _LifecycleResources:
 
 
 async def _start_service(_app: FastAPI) -> _LifecycleResources:
-    global _pool, _config, _valkey, _neo4j
+    global _pool, _config, _valkey, _neo4j, _dependency_health, _loop
 
     logger.info("🚀 API service starting...")
+    _loop = asyncio.get_running_loop()
     _app.state.event_loop_monitor = start_event_loop_monitor()
     config = ApiConfig.from_env()
     _config = config
 
     health_server = HealthServer(API_HEALTH_PORT, get_health_data)
+    # Served per request, so swapping it before start_background() covers every connection.
+    health_server.RequestHandlerClass = _ApiHealthHandler
     health_server.start_background()
     logger.info("🏥 Health server started", port=API_HEALTH_PORT)
 
@@ -396,7 +490,13 @@ async def _start_service(_app: FastAPI) -> _LifecycleResources:
     neo4j = _create_neo4j(config)
     if neo4j is not None:
         _neo4j = neo4j
+    _dependency_health = build_dependency_health(pool, valkey, _neo4j)
     anthropic_client = _configure_routers(config, pool, valkey, _neo4j)
+    if anthropic_client is not None:
+        from api.nlq.config import NLQConfig  # noqa: PLC0415
+        from api.nlq.model_check import ensure_model_served  # noqa: PLC0415
+
+        await ensure_model_served(anthropic_client, NLQConfig.from_env().model)
     logger.info("✅ API service ready", port=API_PORT)
 
     await _activity.ensure_startup_partitions()
@@ -409,6 +509,7 @@ async def _start_service(_app: FastAPI) -> _LifecycleResources:
     _start_import_cache_watch(_app, config, pool, valkey, neo4j)
     _start_explore_hubs(_app, config, valkey, _neo4j)
     _start_genre_tree_refresh(_app, config, valkey, _neo4j)
+    _start_erasure_retry(_app, config)
     return _LifecycleResources(health_server=health_server, anthropic_client=anthropic_client)
 
 
@@ -468,6 +569,16 @@ def _start_genre_tree_refresh(_app: FastAPI, config: ApiConfig, valkey: Any, neo
     logger.info("🌳 Genre tree refresh started", interval=config.genre_tree_refresh_interval, max_age=config.genre_tree_max_age)
 
 
+def _start_erasure_retry(_app: FastAPI, config: ApiConfig) -> None:
+    """Start the loop that finishes erasures whose Neo4j or Valkey step failed (api/routers/activity.py).
+
+    Always on: an erasure the account holder has asked for, and can no longer ask for again,
+    is not something an operator should have to remember to enable.
+    """
+    _app.state.erasure_retry_task = asyncio.create_task(_activity_router.run_erasure_retry_loop(config.erasure_retry_interval))
+    logger.info("🧹 Erasure retry loop started", interval=config.erasure_retry_interval)
+
+
 def _start_ledger_refresh(_app: FastAPI, config: ApiConfig, pool: Any) -> None:
     """Start the identity ledger's change-detection poll when it is enabled (api/ledger_refresh.py)."""
     _app.state.ledger_refresh_task = None
@@ -519,6 +630,9 @@ async def _stop_service(_app: FastAPI, resources: _LifecycleResources) -> None:
     genre_tree_task = getattr(_app.state, "genre_tree_task", None)
     if isinstance(genre_tree_task, asyncio.Task):
         await _cancel_tasks([genre_tree_task])
+    erasure_retry_task = getattr(_app.state, "erasure_retry_task", None)
+    if isinstance(erasure_retry_task, asyncio.Task):
+        await _cancel_tasks([erasure_retry_task])
     if _neo4j:
         await _neo4j.close()
     if _pool:
@@ -576,8 +690,8 @@ _ROUTERS = (
 def _create_application() -> FastAPI:
     application = FastAPI(
         title="GrooveMap API",
-        version="0.1.0",
-        description="User authentication and Discogs OAuth integration for GrooveMap",
+        version=__version__,
+        description=API_DESCRIPTION,
         license_info={"name": "GNU Affero General Public License v3 only", "identifier": "AGPL-3.0-only"},
         openapi_external_docs={"description": "Corresponding source for this API revision", "url": SOURCE_URL},
         default_response_class=JSONResponse,
@@ -587,6 +701,9 @@ def _create_application() -> FastAPI:
     application.state.limiter = limiter
     application.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)  # type: ignore[arg-type]
     install_neo4j_timeout_handler(application)
+    install_dependency_unavailable_handler(application)
+    # Added first so CORS wraps it and a browser can read the refusal.
+    application.add_middleware(RequestSizeLimitMiddleware)
     application.add_middleware(
         CORSMiddleware,
         allow_origins=_cors_origins or ["http://localhost:3000", "http://localhost:8003"],
@@ -615,8 +732,9 @@ async def security_headers(request: Request, call_next: Any) -> Any:
 @app.get("/health")
 @limiter.exempt
 async def health_check() -> JSONResponse:
-    """Service health check endpoint."""
-    return JSONResponse(content=get_health_data())
+    """Service health check endpoint: 200 while the API can serve (healthy or degraded), 503 otherwise."""
+    data = await get_health_data_async()
+    return JSONResponse(content=data, status_code=http_status_for(data["status"]))
 
 
 async def _get_app_config(key: str) -> str | None:
@@ -939,9 +1057,30 @@ def configure_telemetry() -> None:
     instrument_httpx()
 
 
+def _exit_if_schema_missing() -> None:  # pragma: no cover
+    """Stop with one line, not a lifespan traceback, when the database has no schema.
+
+    uvicorn prints the full traceback of any exception raised while the app starts, so the check runs
+    before it. Every other failure (bad settings, an unreachable dependency) is left to the normal start,
+    which reports it as before.
+    """
+
+    async def probe() -> None:
+        pool = await _create_pool(ApiConfig.from_env())
+        await pool.close()
+
+    try:
+        asyncio.run(probe())
+    except SchemaMissingError as error:
+        sys.exit(f"catalog-api: {error}")
+    except Exception:  # noqa: S110  # the real start reports it, with its own logging
+        pass
+
+
 def main() -> None:  # pragma: no cover
     """Entry point for the API service."""
     setup_logging("api", log_file=Path("/logs/api.log"))
+    _exit_if_schema_missing()
     configure_telemetry()
     print(STARTUP_BANNER)
     uvicorn.run(

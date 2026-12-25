@@ -124,6 +124,7 @@ class TestPoolOpenedBeforeHealthy:
                 patch("api.api._start_import_cache_watch"),
                 patch("api.api._start_explore_hubs"),
                 patch("api.api._start_genre_tree_refresh"),
+                patch("api.api._start_erasure_retry"),
             ):
                 app = MagicMock()
                 await api_module._start_service(app)
@@ -303,3 +304,35 @@ class TestPrewarmYieldsToUserSearches:
         with patch.object(api_module, "_pool", None), patch.object(api_module, "execute_search", search):
             await api_module._prewarm_search_cache()
         assert search.await_count == 0
+
+
+class TestMissingSchemaAtStartup:
+    @pytest.mark.asyncio
+    async def test_an_empty_database_stops_start_with_one_line_naming_the_relation(self) -> None:
+        from psycopg.errors import UndefinedTable
+
+        from api.api import SchemaMissingError, _create_pool
+        from tests.fake_postgres import FakePool
+
+        class _StartedPool(FakePool):
+            closed = False
+            min_connections = 6
+            max_connections = 8
+
+            async def initialize(self) -> None:
+                return None
+
+            async def close(self) -> None:
+                self.closed = True
+
+        pool = _StartedPool(raise_on={"": UndefinedTable('relation "sync_history" does not exist')})
+        with patch("api.api.AsyncPostgreSQLPool", return_value=pool), pytest.raises(SchemaMissingError) as raised:
+            await _create_pool(_config())
+
+        message = str(raised.value)
+        assert "\n" not in message
+        assert 'relation "sync_history"' in message
+        assert "just dev-up" in message
+        assert "schema-init" in message
+        assert "groovemap-music/deployment" in message
+        assert pool.closed

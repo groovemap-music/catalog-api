@@ -14,9 +14,21 @@ import secrets
 from datetime import UTC, datetime, timedelta
 
 from api.auth import _verify_password, b64url_encode
+from api.valkey_keys import REVOKED_FALLBACK_TTL_SECONDS
 
 
 ADMIN_TOKEN_EXPIRE_MINUTES = 30
+
+
+def longest_token_lifetime_seconds(jwt_expire_minutes: int) -> int:
+    """The longest any token this service issues can stay valid, in seconds.
+
+    User tokens last ``jwt_expire_minutes``, admin tokens a fixed ``ADMIN_TOKEN_EXPIRE_MINUTES``, so a
+    revocation marker that must outlive every token it covers (``password_changed:{user}``) takes its TTL
+    from the larger of the two, never from ``jwt_expire_minutes`` alone. The floor is the fallback TTL
+    given to a ``revoked:jti`` key whose token carries no ``exp``.
+    """
+    return max(jwt_expire_minutes * 60, ADMIN_TOKEN_EXPIRE_MINUTES * 60, REVOKED_FALLBACK_TTL_SECONDS)
 
 
 def create_admin_token(

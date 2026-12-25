@@ -112,6 +112,36 @@ class TestResetRequest:
         mock_valkey.setex.assert_called_once()
         channel.send_password_reset.assert_called_once()
 
+    @pytest.mark.parametrize("known", [True, False])
+    def test_reset_request_without_mail_transport_does_not_claim_sent(
+        self,
+        test_client: TestClient,
+        mock_cur: AsyncMock,
+        mock_valkey: AsyncMock,
+        known: bool,
+    ) -> None:
+        """With no mail transport the endpoint must say so (same for every email),
+        mint no token, and log an operator alert that carries no email or link."""
+        from structlog.testing import capture_logs
+
+        mock_cur.fetchone = AsyncMock(return_value=make_sample_user_row() if known else None)
+        email = TEST_USER_EMAIL if known else "unknown@example.com"
+        original_channel = auth_router._notification_channel
+        auth_router._notification_channel = None
+        try:
+            with capture_logs() as captured:
+                response = test_client.post("/api/auth/reset-request", json={"email": email})
+        finally:
+            auth_router._notification_channel = original_channel
+
+        assert response.status_code == 503
+        assert "not available" in response.json()["detail"]
+        assert "has been sent" not in response.text
+        mock_valkey.setex.assert_not_called()
+        alerts = [e for e in captured if e.get("alert") == "password_reset_email_unconfigured"]
+        assert len(alerts) == 1
+        assert email not in str(captured)
+
     def test_reset_request_unknown_email_does_not_touch_valkey_or_notify(
         self,
         test_client: TestClient,
@@ -203,7 +233,7 @@ class TestResetConfirm:
         mock_valkey.getdel = AsyncMock(return_value=token_payload)
         response = test_client.post(
             "/api/auth/reset-confirm",
-            json={"token": "valid-token", "new_password": "newpassword123"},
+            json={"token": "valid-token", "new_password": "cobalt-heron-lantern-42"},
         )
         assert response.status_code == 200
         assert "reset" in response.json()["message"].lower()
@@ -217,7 +247,7 @@ class TestResetConfirm:
         mock_valkey.getdel = AsyncMock(return_value=None)
         response = test_client.post(
             "/api/auth/reset-confirm",
-            json={"token": "invalid-token", "new_password": "newpassword123"},
+            json={"token": "invalid-token", "new_password": "cobalt-heron-lantern-42"},
         )
         assert response.status_code == 400
 
@@ -243,7 +273,7 @@ class TestResetConfirm:
         mock_valkey.getdel = AsyncMock(return_value=token_payload)
         response = test_client.post(
             "/api/auth/reset-confirm",
-            json={"token": "valid-token", "new_password": "newpassword123"},
+            json={"token": "valid-token", "new_password": "cobalt-heron-lantern-42"},
         )
         assert response.status_code == 200
 
@@ -1648,7 +1678,7 @@ class TestChangePassword:
         mock_cur.fetchone = AsyncMock(return_value=make_sample_user_row())
         response = test_client.post(
             "/api/auth/change-password",
-            json={"current_password": "testpassword", "new_password": "newpassword123"},
+            json={"current_password": "testpassword", "new_password": "cobalt-heron-lantern-42"},
             headers=auth_headers,
         )
         assert response.status_code == 200
@@ -1669,7 +1699,7 @@ class TestChangePassword:
         mock_cur.fetchone = AsyncMock(return_value=make_sample_user_row())
         response = test_client.post(
             "/api/auth/change-password",
-            json={"current_password": "testpassword", "new_password": "newpassword123"},
+            json={"current_password": "testpassword", "new_password": "cobalt-heron-lantern-42"},
             headers=auth_headers,
         )
         assert response.status_code == 200
@@ -1691,7 +1721,7 @@ class TestChangePassword:
         mock_cur.fetchone = AsyncMock(return_value=make_sample_user_row())
         response = test_client.post(
             "/api/auth/change-password",
-            json={"current_password": "wrongpassword", "new_password": "newpassword123"},
+            json={"current_password": "wrongpassword", "new_password": "cobalt-heron-lantern-42"},
             headers=auth_headers,
         )
         assert response.status_code == 401
@@ -1702,7 +1732,7 @@ class TestChangePassword:
         test_client: TestClient,
         auth_headers: dict[str, str],
     ) -> None:
-        """New password shorter than 8 characters returns 422 (validation error)."""
+        """New password shorter than the minimum returns 422 (validation error)."""
         response = test_client.post(
             "/api/auth/change-password",
             json={"current_password": "testpassword", "new_password": "short"},
@@ -1717,7 +1747,7 @@ class TestChangePassword:
         """No auth token returns 401."""
         response = test_client.post(
             "/api/auth/change-password",
-            json={"current_password": "testpassword", "new_password": "newpassword123"},
+            json={"current_password": "testpassword", "new_password": "cobalt-heron-lantern-42"},
         )
         assert response.status_code == 401
 
@@ -1731,7 +1761,7 @@ class TestChangePassword:
         mock_cur.fetchone = AsyncMock(return_value=None)
         response = test_client.post(
             "/api/auth/change-password",
-            json={"current_password": "testpassword", "new_password": "newpassword123"},
+            json={"current_password": "testpassword", "new_password": "cobalt-heron-lantern-42"},
             headers=auth_headers,
         )
         assert response.status_code == 404
