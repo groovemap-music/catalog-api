@@ -155,6 +155,19 @@ def test_a_yaml_suffix_workflow_is_scanned_too(tmp_path: Path) -> None:
         pin.scan_workflows(tmp_path)
 
 
+def test_a_bare_carriage_return_in_a_workflow_file_is_rejected(tmp_path: Path) -> None:
+    # Written as bytes: text mode would turn the CR into a newline before the checker sees it.
+    (tmp_path / "a.yml").write_bytes(_workflow(f"    uses: {PIN}\r    uses: other").encode("utf-8"))
+    with pytest.raises(pin.PinError, match="carriage return"):
+        pin.scan_workflows(tmp_path)
+
+
+def test_a_workflow_file_that_is_not_utf8_still_fails(tmp_path: Path) -> None:
+    (tmp_path / "a.yml").write_bytes(b"\xff\xfe" + _workflow(f"    uses: {PIN}").encode("utf-8"))
+    with pytest.raises((pin.PinError, UnicodeDecodeError)):
+        pin.scan_workflows(tmp_path)
+
+
 def test_this_repositorys_workflows_have_only_readable_pins() -> None:
     pins = pin.scan_workflows()
     assert pins
