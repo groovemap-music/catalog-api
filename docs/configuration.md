@@ -221,6 +221,8 @@ origin in production so password-reset links do not point at localhost.
 | `EXTRACTOR_DISCOGS_HEALTH_PORT` | `EXTRACTOR_HEALTH_PORT` or `8000` | Port of the Discogs producer's trigger and health endpoints |
 | `EXTRACTOR_MUSICBRAINZ_HOST` | `extractor-musicbrainz` | Host of the MusicBrainz producer's trigger and health endpoints |
 | `EXTRACTOR_MUSICBRAINZ_HEALTH_PORT` | `8000` | Port of the MusicBrainz producer's trigger and health endpoints |
+| `EXTRACTOR_DISCOGS_TRIGGER_TOKEN` | unset | Bearer token sent to the Discogs producer's `POST /trigger`; must equal its `TRIGGER_TOKEN`. `EXTRACTOR_DISCOGS_TRIGGER_TOKEN_FILE` reads it from a file. Unset sends no header |
+| `EXTRACTOR_MUSICBRAINZ_TRIGGER_TOKEN` | unset | Same for the MusicBrainz producer; `EXTRACTOR_MUSICBRAINZ_TRIGGER_TOKEN_FILE` reads it from a file |
 | `EXTRACTOR_HOST` | unset | Deprecated Discogs fallback for `EXTRACTOR_DISCOGS_HOST`; remove after one release |
 | `EXTRACTOR_HEALTH_PORT` | unset | Deprecated Discogs fallback for `EXTRACTOR_DISCOGS_HEALTH_PORT`; remove after one release |
 | `DISCOGS_DATA_ROOT` | unset | Mounted Discogs validation-result root exposed by extraction-analysis routes |
@@ -264,7 +266,14 @@ forms. [`discogs-ingestion`](https://github.com/groovemap-music/discogs-ingestio
 own source acquisition and the result trees mounted at the two data roots. The administrative
 extraction trigger dispatches by `source` to the per-source `EXTRACTOR_<SOURCE>_HOST` and
 `EXTRACTOR_<SOURCE>_HEALTH_PORT` endpoints. The legacy `EXTRACTOR_HOST`/`EXTRACTOR_HEALTH_PORT`
-pair is honored as the Discogs fallback for one release; it never affects MusicBrainz. Catalog
+pair is honored as the Discogs fallback for one release; it never affects MusicBrainz.
+
+Current producers require `Authorization: Bearer <TRIGGER_TOKEN>` on `POST /trigger` and answer
+`503` when they have no token. Set each source's `EXTRACTOR_<SOURCE>_TRIGGER_TOKEN` to that
+producer's `TRIGGER_TOKEN`. With none set, no header is sent, so older producers keep working.
+When a producer answers `401`/`403` or `503`, the run is recorded as failed and the API answers
+`502` naming the setting to fix. The token is never logged or stored in the extraction history,
+and the trigger request never follows redirects. Catalog
 API does not schedule or coordinate ingestion.
 
 ## Snapshots, NLQ, and runtime

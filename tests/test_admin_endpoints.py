@@ -484,6 +484,120 @@ class TestExtractionTriggerSourceRouting:
         assert resp.status_code == 422
         mock_client_cls.assert_not_called()
 
+    @pytest.mark.parametrize("source", ["discogs", "musicbrainz"])
+    @patch("api.routers.admin._track_extraction", new=AsyncMock())
+    @patch("api.routers.admin.record_audit_entry", new=AsyncMock())
+    @patch("api.routers.admin.httpx.AsyncClient")
+    def test_sends_each_sources_own_token(
+        self,
+        mock_client_cls: Any,
+        source: str,
+        test_client: TestClient,
+        mock_cur: AsyncMock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from dataclasses import replace
+
+        import api.routers.admin as admin_mod
+
+        monkeypatch.setattr(admin_mod, "_tracking_tasks", {})
+        monkeypatch.setattr(
+            admin_mod,
+            "_config",
+            replace(admin_mod._config, extractor_discogs_trigger_token="dg-token", extractor_musicbrainz_trigger_token="mb-token"),  # noqa: S106
+        )
+        mock_cur.fetchone = AsyncMock(return_value={"id": str(uuid4())})
+        instance = self._client(mock_client_cls)
+
+        resp = test_client.post("/api/admin/extractions/trigger", json={"source": source}, headers=_admin_auth_headers())
+
+        assert resp.status_code == 202
+        expected = "dg-token" if source == "discogs" else "mb-token"
+        assert instance.post.call_args.kwargs["headers"] == {"Authorization": f"Bearer {expected}"}
+        # A redirect must never carry the token to another host.
+        assert mock_client_cls.call_args.kwargs["follow_redirects"] is False
+
+    @patch("api.routers.admin._track_extraction", new=AsyncMock())
+    @patch("api.routers.admin.record_audit_entry", new=AsyncMock())
+    @patch("api.routers.admin.httpx.AsyncClient")
+    def test_no_token_sends_no_header(
+        self,
+        mock_client_cls: Any,
+        test_client: TestClient,
+        mock_cur: AsyncMock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from dataclasses import replace
+
+        import api.routers.admin as admin_mod
+
+        monkeypatch.setattr(admin_mod, "_tracking_tasks", {})
+        monkeypatch.setattr(
+            admin_mod, "_config", replace(admin_mod._config, extractor_discogs_trigger_token=None, extractor_musicbrainz_trigger_token=None)
+        )
+        mock_cur.fetchone = AsyncMock(return_value={"id": str(uuid4())})
+        instance = self._client(mock_client_cls)
+
+        resp = test_client.post("/api/admin/extractions/trigger", json={"source": "discogs"}, headers=_admin_auth_headers())
+
+        assert resp.status_code == 202
+        assert instance.post.call_args.kwargs["headers"] == {}
+
+    @pytest.mark.parametrize("source", ["discogs", "musicbrainz"])
+    @pytest.mark.parametrize(("refusal", "phrase"), [(401, "rejected"), (403, "rejected"), (503, "TRIGGER_TOKEN")])
+    @patch("api.routers.admin.httpx.AsyncClient")
+    def test_refusal_is_a_recorded_configuration_error(
+        self,
+        mock_client_cls: Any,
+        source: str,
+        refusal: int,
+        phrase: str,
+        test_client: TestClient,
+        mock_cur: AsyncMock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from dataclasses import replace
+
+        import api.routers.admin as admin_mod
+
+        secret = "s3cret-token-value"
+        monkeypatch.setattr(
+            admin_mod,
+            "_config",
+            replace(admin_mod._config, extractor_discogs_trigger_token=secret, extractor_musicbrainz_trigger_token=secret),
+        )
+        mock_cur.fetchone = AsyncMock(return_value={"id": str(uuid4())})
+        instance = self._client(mock_client_cls)
+        instance.post.return_value.status_code = refusal
+
+        resp = test_client.post("/api/admin/extractions/trigger", json={"source": source}, headers=_admin_auth_headers())
+
+        setting = f"EXTRACTOR_{source.upper()}_TRIGGER_TOKEN"
+        assert resp.status_code == 502
+        assert setting in resp.json()["detail"]
+        assert phrase in resp.json()["detail"]
+        assert secret not in resp.text
+        # The run is not left pending: it is failed with the same message, and carries no token.
+        update = next(c for c in mock_cur.execute.call_args_list if "SET status = 'failed'" in c.args[0] and "error_message = %s" in c.args[0])
+        assert setting in update.args[1][0]
+        assert secret not in repr(mock_cur.execute.call_args_list)
+
+    def test_config_reads_tokens_by_value_or_file(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+        from api.config import ApiConfig
+
+        token_file = tmp_path / "mb-token"
+        token_file.write_text("from-file\n")
+        monkeypatch.setenv("EXTRACTOR_DISCOGS_TRIGGER_TOKEN", "from-env")
+        monkeypatch.delenv("EXTRACTOR_MUSICBRAINZ_TRIGGER_TOKEN", raising=False)
+        monkeypatch.setenv("EXTRACTOR_MUSICBRAINZ_TRIGGER_TOKEN_FILE", str(token_file))
+
+        config = ApiConfig.from_env()
+
+        assert config.extractor_discogs_trigger_token == "from-env"
+        assert config.extractor_musicbrainz_trigger_token == "from-file"
+        assert "from-env" not in repr(config)
+        assert "from-file" not in repr(config)
+
     def test_per_source_urls_and_discogs_fallback_config(self, monkeypatch: pytest.MonkeyPatch) -> None:
         import api.routers.admin as admin_mod
         from api.config import ApiConfig
