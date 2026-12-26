@@ -2,6 +2,82 @@
 
 All notable changes to this project will be documented here by Commitizen.
 
+## v0.19.0 (2026-12-25)
+
+### Release notes
+
+#### Breaking changes
+
+These changes need action from existing deployments and callers. Each item says what to do.
+
+- **Anonymous queries need a user token.** An uncached `POST /api/nlq/query` from an anonymous caller now answers `401` ("Log in to ask a new question") instead of running. Cached answers are still served to anyone. Clients that ask anonymously (graph-explorer's Ask pill when logged out, mcp-server's `nlq_query` tool) must send a user token, or accept cache-only answers.
+- **Self-service registration is closed by default.** `POST /api/auth/register` answers `403` unless `REGISTRATION_ENABLED=true`. Create the first account with `catalog-admin-setup`, and set the flag only on an install that should accept public sign-ups. When the API has no configuration, registration answers `503`.
+- **Passwords need 12 characters and must not be common.** Registration, password reset, password change and `catalog-admin-setup` refuse a password under 12 characters or on the first-party common-password list (`api/data/common_passwords.txt`). Sign-in is not affected. Choose a longer password for any new account.
+- **Logins are throttled per account.** After 3 wrong passwords for an email, further attempts answer `429` with `Retry-After`, doubling from 30 seconds to a 15 minute cap. A correct password clears the lock. Automation that retries bad credentials will be locked out; fix the credentials. The throttle fails open when Valkey is unreachable.
+- **Admin login needs the TOTP code when 2FA is on.** `POST /api/admin/auth/login` without `totp_code` answers `401` with `requires_2fa: true`. Resend the email, password and six-digit `totp_code`. Five wrong codes lock 2FA for 15 minutes.
+- **Each TOTP code is accepted once.** A code already used, or from an earlier time step, is refused on `/api/auth/2fa/verify` and on admin login. When Valkey is unreachable, those routes answer `503` and issue no token. Wait for the next code, and make sure Valkey is up before signing in.
+- **`POST /api/sync` needs a linked Discogs account.** Without one it answers `409`, starts nothing and writes no sync history row. Connect Discogs first.
+- **Request size limits apply to every route.** A body over 256 KiB answers `413`, a path plus query string over 32 KiB answers `414`, and a request string over its field limit answers `422` naming the field. Raise `MAX_REQUEST_BODY_BYTES` or `MAX_REQUEST_TARGET_BYTES` if a legitimate caller needs more. The rarity-score page endpoint takes up to 4 MiB (`MAX_RARITY_PAGE_BODY_BYTES`).
+- **The NLQ model must be served.** The default `NLQ_MODEL` is now `claude-sonnet-5-5`, because `claude-sonnet-4-20250514` was retired on 15 June 2026. At startup the API checks `NLQ_MODEL` against the Models API and refuses to start when it is not served. If you pin `NLQ_MODEL`, set it to a model the key can use.
+- **NLQ has a per-user and a global daily budget, and its rate limit now applies.** Each signed-in user gets `NLQ_USER_DAILY_QUERY_LIMIT` new questions a day (default 50 per UTC day), checked before the global budget. Past it, that user's uncached queries answer `429` with `Retry-After` and "You have asked today's allowance of new questions; try again tomorrow". Queries that run also share `NLQ_DAILY_QUERY_LIMIT` (default 500 per UTC day); past it, everyone's uncached queries answer `429` until UTC midnight with "The daily question budget is spent; try again tomorrow". Cached answers still work in both cases. A limit of `0` or less turns that cap off. `NLQ_RATE_LIMIT` (default `10/minute`) was parsed but never applied; it now limits each signed-in user, or each address when anonymous. Raise the budget if the default is too low for your use.
+- **Dependency outages answer `503`.** Authenticated routes answer `503` while Postgres, Neo4j or Valkey is unreachable, instead of a 500 or a token no request accepts. `/health` reports each dependency and answers `503` when the API cannot serve; with Neo4j or Valkey down it is `degraded` and still `200`. Monitors should treat `503` as down.
+
+#### Other changes
+
+- **Login and password costs rise.** New password hashes use PBKDF2-SHA256 at 600,000 iterations (was 100,000). Older hashes still verify and are upgraded on the next successful login. Expect each sign-in to take longer.
+- **Password changes end every older token.** The `password_changed` marker now lives as long as the longest-lived token, including admin tokens with their fixed 30-minute life.
+- **Malformed `Authorization` headers answer `401`** on required-auth routes, or are treated as anonymous on optional-auth routes, instead of a 500.
+- **Identifiers may contain `/`.** Lookup and node routes accept values such as `Funk / Soul` whether the slash is sent as `/` or `%2F`. A `.` or `..` segment answers `404`.
+- **Erasure stays open until it is complete.** An erasure whose Neo4j or Valkey step fails stays open, and its owed steps are retried until it completes.
+- **Password reset does not claim a link was sent** when no mail transport is configured. It answers `503` and mints no token, with a message that the reset email is not available on this server.
+- **OpenAPI publishes the package version and description.**
+- **The database schema pin is `groovemap-database-schema==0.16.1`** (it was declared as 0.7.0 while the lock installed 0.16.1). The API stops with a one-line message when the schema is missing; `just dev-up` and `just dev-down` run the local stack.
+- **JSON is written with meteorjson, not orjson.** The snapshot store (`api/snapshot_store.py`) and the JSON log renderer in groovemap-runtime's `setup_logging` (`common/config.py`) both use the patched `meteorjson` (3.13.0 in the lock). The service no longer imports orjson, and `just audit` runs pip-audit with no ignored advisories.
+- **Source distributions contain only tracked project files**, checked by `scripts/check_sdist.py`. This is a release-build change; it does not change the running service.
+
+### BREAKING CHANGE
+
+- an anonymous uncached POST /api/nlq/query now returns
+401 instead of running. Clients that ask anonymously (graph-explorer's
+Ask pill when logged out, mcp-server's nlq_query tool) get answers only
+from the cache until they send a user token.
+
+### Feat
+
+- **auth**: add REGISTRATION_ENABLED, closing self-service registration by default
+
+### Fix
+
+- **deps**: regenerate uv.lock at lock revision 5
+- **security**: reject a bare carriage return in workflow files read by the automation pin check
+- **security**: scan .yaml workflows for automation pins too
+- **security**: verify the automation pin is the release tag its comment names
+- **deps**: declare the database-schema version the lock installs, and check it
+- **auth**: accept each TOTP code once, refusing replayed and older steps
+- **api**: stop with a one-line message when the schema is missing; add dev-up/dev-down
+- **tests**: keep the evaluation snapshot test out of the committed golden file
+- **api**: answer dependency outages with 503 and report each dependency in health
+- **sync**: refuse POST /api/sync with 409 when no Discogs account is linked
+- **auth**: outlive every token with the password_changed marker
+- **auth**: make the login throttle atomic and upgrade admin hashes too
+- **auth**: throttle logins per account, refuse common passwords, raise PBKDF2 cost
+- **api**: publish the package version and description in OpenAPI
+- **auth**: answer 401 or anonymous for a malformed Authorization header
+- **auth**: refuse registration when the API is not configured
+- **packaging**: promote patched runtime dependency metadata
+- **security**: use patched JSON codec and retain dependency contracts
+- **api**: carry identifiers with a slash in the lookup and node routes
+- **auth**: stop claiming a reset link was sent when no mail transport is configured
+- **build**: pack only tracked project files into the sdist
+- **api**: bound request bodies, URLs and every request string
+- **erasure**: keep an erasure open until Neo4j and Valkey clear, and retry the owed steps
+- **nlq**: give each user a daily allowance inside the global budget
+- **nlq**: require login and a daily budget before a query reaches the model
+- **nlq**: clamp every model-supplied tool limit to its route's bounds
+- **nlq**: replace the retired default model and refuse an unserved one
+- **security**: serialize snapshots and logs without orjson
+- **admin**: require the TOTP code at admin login when 2FA is enabled
+
 ## v0.18.0 (2026-12-08)
 
 ### BREAKING CHANGE
