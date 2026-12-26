@@ -104,8 +104,10 @@ class ApiConfig:
     resend_sender_name: str = "GrooveMap"
     extractor_discogs_host: str = "extractor-discogs"
     extractor_discogs_port: int = 8000
+    extractor_discogs_trigger_token: str | None = field(default=None, repr=False)
     extractor_musicbrainz_host: str = "extractor-musicbrainz"
     extractor_musicbrainz_port: int = 8000
+    extractor_musicbrainz_trigger_token: str | None = field(default=None, repr=False)
     rabbitmq_host: str = "rabbitmq"
     rabbitmq_port: int = 5672
     rabbitmq_username: str = "groovemap"
@@ -198,8 +200,10 @@ class ApiConfig:
             # are the Discogs fallback for one release.
             extractor_discogs_host=getenv("EXTRACTOR_DISCOGS_HOST", getenv("EXTRACTOR_HOST", "extractor-discogs")),
             extractor_discogs_port=_coerce_port(getenv("EXTRACTOR_DISCOGS_HEALTH_PORT", getenv("EXTRACTOR_HEALTH_PORT", "8000")), 8000),
+            extractor_discogs_trigger_token=get_secret("EXTRACTOR_DISCOGS_TRIGGER_TOKEN") or None,
             extractor_musicbrainz_host=getenv("EXTRACTOR_MUSICBRAINZ_HOST", "extractor-musicbrainz"),
             extractor_musicbrainz_port=_coerce_port(getenv("EXTRACTOR_MUSICBRAINZ_HEALTH_PORT", "8000"), 8000),
+            extractor_musicbrainz_trigger_token=get_secret("EXTRACTOR_MUSICBRAINZ_TRIGGER_TOKEN") or None,
             rabbitmq_host=getenv("RABBITMQ_HOST", "rabbitmq"),
             rabbitmq_port=_coerce_port(getenv("RABBITMQ_PORT", "5672"), 5672),
             rabbitmq_username=get_secret("RABBITMQ_USERNAME", "groovemap"),

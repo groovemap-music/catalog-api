@@ -455,6 +455,34 @@ def _extractor_base_url(config: ApiConfig, source: str) -> str:
     raise ValueError(f"Unknown extraction source: {source!r}")
 
 
+def _extractor_token_setting(source: str) -> str:
+    """Name of the setting that holds ``source``'s extractor trigger token."""
+    return f"EXTRACTOR_{source.upper()}_TRIGGER_TOKEN"
+
+
+def _extractor_trigger_headers(config: ApiConfig, source: str) -> dict[str, str]:
+    """Authorization header for ``source``'s extractor, or none when no token is configured.
+
+    Extractors released before trigger tokens existed take no header, so an unset token sends
+    none. The token is never logged, stored or put in an error.
+    """
+    token = getattr(config, f"extractor_{source}_trigger_token", None)
+    return {"Authorization": f"Bearer {token}"} if token else {}
+
+
+def _trigger_refusal(source: str, status_code: int) -> str | None:
+    """Configuration error for an extractor's refusal of POST /trigger, or None if it is not one."""
+    setting = _extractor_token_setting(source)
+    if status_code in (401, 403):
+        return f"The {source} extractor rejected the trigger token. Set {setting} (or {setting}_FILE) to the extractor's TRIGGER_TOKEN."
+    if status_code == 503:
+        return (
+            f"The {source} extractor has its trigger disabled because it has no TRIGGER_TOKEN. "
+            f"Set TRIGGER_TOKEN on the extractor and the same value as {setting} (or {setting}_FILE) here."
+        )
+    return None
+
+
 # Entity types each source's extractor reports in its /health extraction_progress, named as
 # that payload names them. Each extractor reports only its own types, and a run records exactly
 # its source's types, so this list also decides which payload keys a run reads.
@@ -662,8 +690,10 @@ async def trigger_extraction(
 
     # Call extractor /trigger
     try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.post(trigger_url, json={"force_reprocess": True})
+        # Never follow a redirect: httpx would not carry the bearer token to another host,
+        # and a trigger has no business being answered from somewhere else.
+        async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
+            resp = await client.post(trigger_url, json={"force_reprocess": True}, headers=_extractor_trigger_headers(_config, source))
 
         if resp.status_code == 202:
             # Update to running
@@ -696,6 +726,16 @@ async def trigger_extraction(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Extraction already in progress",
             )
+
+        refusal = _trigger_refusal(source, resp.status_code)
+        if refusal is not None:
+            async with _pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+                await cur.execute(
+                    "UPDATE extraction_history SET status = 'failed', completed_at = NOW(), error_message = %s WHERE id = %s",
+                    (refusal, extraction_id),
+                )
+            logger.error("❌ Extractor refused the trigger", extraction_id=extraction_id, source=source, status_code=resp.status_code)
+            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=refusal)
 
         # Unexpected status
         async with _pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
