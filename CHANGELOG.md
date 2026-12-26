@@ -2,6 +2,22 @@
 
 All notable changes to this project will be documented here by Commitizen.
 
+## v0.20.0 (2026-12-26)
+
+### Release notes
+
+#### Breaking changes
+
+Nothing breaks on upgrade. Each item says what an operator must set and when.
+
+- **Extractor trigger tokens.** The administrative extraction trigger now sends `Authorization: Bearer <token>` to an extractor's `POST /trigger`. Set `EXTRACTOR_DISCOGS_TRIGGER_TOKEN` and `EXTRACTOR_MUSICBRAINZ_TRIGGER_TOKEN` (or their `_FILE` forms) on the API, each equal to that extractor's `TRIGGER_TOKEN`. With neither set, no header is sent, so older extractors keep working.
+- **Refusals fail the run and name the setting.** A `401`, `403` or `503` from an extractor's trigger now marks the extraction run `failed` and answers the API caller `502`, with a message naming the setting to fix. The token is never logged or stored in the extraction history, and the trigger request never follows redirects.
+- **Upgrade order.** Deploy this release with or before `discogs-ingestion` v0.6.0 and `musicbrainz-ingestion` v0.6.0, which refuse `POST /trigger` without a token. Otherwise the console's extraction buttons fail.
+
+### Feat
+
+- **admin**: send each extractor's trigger token and report refusals
+
 ## v0.19.0 (2026-12-25)
 
 ### Release notes
