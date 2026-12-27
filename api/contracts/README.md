@@ -24,10 +24,19 @@ not deployment secrets.
 
 A path written `{name:path}` in a consumer registry means the value may contain `/`, sent
 either as `%2F` or as written. The `node` and `node_label` operations (`node_id`) and the
-`lookup` operation (`value`) are declared this way. The producer refuses a value that is empty
+`lookup` operation (`value`) are declared this way, and so are `credits_person`,
+`credits_profile` and `credits_timeline` (`name`) and `collaborators` (`artist_id`), so a person
+or artist such as `AC/DC` can be asked for. A name that ends in `/profile` or `/timeline` is
+always read as that sub-route; to ask for such a person, repeat the suffix
+(`/api/credits/person/x%2Fprofile/profile` is the profile of `x/profile`). The producer refuses a value that is empty
 or has a `.` or `..` segment with the `404` an unknown route gets. OpenAPI shows the same
 paths without `:path`. This widens v1: every request that resolved before still resolves,
 except that a trailing slash is now part of the value instead of being redirected away.
+
+A consumer must promote the registry that declares these paths before it sends a slash:
+graph-explorer promotes `graph-explorer/v1/routes.json` (`credits_person`, `credits_profile`,
+`credits_timeline`, `collaborators`), and mcp-server promotes `mcp-server/v1/routes.json`
+(`collaborators`). Until then each keeps working for values without a slash.
 
 ## Graph Explorer v1 promotion
 

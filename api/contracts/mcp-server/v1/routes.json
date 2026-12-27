@@ -2,7 +2,7 @@
   "consumer": "groovemap-music/mcp-server",
   "operations": {
     "activity_events": {"method": "POST", "path": "/api/activity/events"},
-    "collaborators": {"method": "GET", "path": "/api/collaborators/{artist_id}"},
+    "collaborators": {"method": "GET", "path": "/api/collaborators/{artist_id:path}"},
     "fit_release": {"method": "GET", "path": "/api/fit/release/{release_id}"},
     "genre_tree": {"method": "GET", "path": "/api/genre-tree"},
     "graph_stats": {"method": "GET", "path": "/api/graph/stats"},

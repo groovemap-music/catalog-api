@@ -40,6 +40,7 @@ from api.queries.credits_queries import (
     get_role_leaderboard,
     get_shared_credits,
 )
+from api.path_identifiers import is_refused_identifier, unknown_route
 from api.telemetry import CACHE_CREDITS_LEADERBOARD, CACHE_CREDITS_PERSON, cache_get, record_cache_write_failure
 from api.valkey_keys import valkey_key
 
@@ -61,16 +62,23 @@ def configure(neo4j: Any, valkey: Any = None) -> None:
     _valkey = valkey
 
 
-# ── Person sub-routes MUST be declared before the catch-all {name} route ──
+# ── Person sub-routes MUST be declared before the catch-all {name:path} route ──
+#
+# ``name`` may contain ``/`` (see :mod:`api.path_identifiers`). A request that ends in ``/profile`` or
+# ``/timeline`` is always that sub-route, so a person whose name itself ends that way is asked for by
+# repeating the suffix: ``/api/credits/person/x%2Fprofile/profile`` is the profile of the person
+# ``x/profile``. The bare credits route cannot reach such a name.
 
 
-@router.get("/api/credits/person/{name}/timeline")
+@router.get("/api/credits/person/{name:path}/timeline")
 @limiter.limit("60/minute")
 async def person_timeline(
     request: Request,  # noqa: ARG001 -- required by slowapi
     name: str,
 ) -> JSONResponse:
     """Credits over time — year-by-year activity."""
+    if is_refused_identifier(name):
+        return unknown_route()
     if not _neo4j_driver:
         return JSONResponse(content={"error": "Service not ready"}, status_code=503)
 
@@ -83,13 +91,15 @@ async def person_timeline(
     return JSONResponse(content=response.model_dump())
 
 
-@router.get("/api/credits/person/{name}/profile")
+@router.get("/api/credits/person/{name:path}/profile")
 @limiter.limit("60/minute")
 async def person_profile(
     request: Request,  # noqa: ARG001 -- required by slowapi
     name: str,
 ) -> JSONResponse:
     """Summary profile for a credited person."""
+    if is_refused_identifier(name):
+        return unknown_route()
     if not _neo4j_driver:
         return JSONResponse(content={"error": "Service not ready"}, status_code=503)
 
@@ -124,7 +134,7 @@ def _credits_page_cacheable(limit: int, offset: int) -> bool:
     return limit == _CREDITS_PAGE_DEFAULT and offset % limit == 0 and offset < limit * _CREDITS_CACHE_MAX_PAGES
 
 
-@router.get("/api/credits/person/{name}")
+@router.get("/api/credits/person/{name:path}")
 @limiter.limit("60/minute")
 async def person_credits(
     request: Request,  # noqa: ARG001 -- required by slowapi
@@ -138,6 +148,8 @@ async def person_credits(
     by ``limit`` until ``has_more`` is false. Before this was paginated the whole list came back at once
     (60,758 rows for the busiest mastering engineer).
     """
+    if is_refused_identifier(name):
+        return unknown_route()
     if not _neo4j_driver:
         return JSONResponse(content={"error": "Service not ready"}, status_code=503)
 

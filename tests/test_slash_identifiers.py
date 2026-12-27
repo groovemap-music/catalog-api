@@ -101,3 +101,112 @@ def test_contract_promises_a_slash_on_both_routes(test_client: TestClient, consu
     ):
         assert test_client.get(f"{node}?type=genre").status_code == 200
         assert test_client.get(lookup).status_code == 200
+
+
+@pytest.mark.parametrize("safe", ENCODINGS)
+@pytest.mark.parametrize("suffix", ["", "/profile", "/timeline"])
+def test_credits_person_routes_take_a_name_with_a_slash(test_client: TestClient, safe: str, suffix: str) -> None:
+    """Each route is reached with the whole name, however the slash was sent, and no route shadows another."""
+    seen: list[str] = []
+
+    async def record(_driver: Any, name: str, *_args: Any, **_kwargs: Any) -> Any:
+        seen.append(name)
+        return None
+
+    with (
+        patch("api.routers.credits._neo4j_driver", object()),
+        patch("api.routers.credits.get_person_credits", record),
+        patch("api.routers.credits.get_person_profile", record),
+        patch("api.routers.credits.get_person_timeline", record),
+    ):
+        test_client.get(f"/api/credits/person/{quote('AC/DC', safe=safe)}{suffix}")
+        # A name that itself ends in a sub-route name is that sub-route; repeating the suffix asks for the person.
+        test_client.get(f"/api/credits/person/{quote('x/profile', safe=safe)}/profile")
+
+    assert seen[0] == "AC/DC"
+    assert seen[1] == "x/profile"
+
+
+def test_credits_person_suffix_selects_the_route_not_the_name(test_client: TestClient) -> None:
+    calls: dict[str, list[str]] = {"credits": [], "profile": [], "timeline": []}
+
+    def recorder(kind: str) -> Any:
+        async def record(_driver: Any, name: str, *_args: Any, **_kwargs: Any) -> Any:
+            calls[kind].append(name)
+            return None
+
+        return record
+
+    with (
+        patch("api.routers.credits._neo4j_driver", object()),
+        patch("api.routers.credits.get_person_credits", recorder("credits")),
+        patch("api.routers.credits.get_person_profile", recorder("profile")),
+        patch("api.routers.credits.get_person_timeline", recorder("timeline")),
+    ):
+        test_client.get("/api/credits/person/Bob%20Ludwig/profile")
+        test_client.get("/api/credits/person/Bob%20Ludwig/timeline")
+        test_client.get("/api/credits/person/a%2Fb/profile")
+        test_client.get("/api/credits/person/a%2Fprofile")
+
+    assert calls["profile"] == ["Bob Ludwig", "a/b", "a"]
+    assert calls["timeline"] == ["Bob Ludwig"]
+    assert calls["credits"] == []
+
+
+@pytest.mark.parametrize("path", [*DOT_PATHS, ""])
+@pytest.mark.parametrize("suffix", ["", "/profile", "/timeline"])
+def test_credits_person_refuses_dot_segments_and_an_empty_name(test_client: TestClient, path: str, suffix: str) -> None:
+    query = AsyncMock()
+    with (
+        patch("api.routers.credits._neo4j_driver", object()),
+        patch("api.routers.credits.get_person_credits", query),
+        patch("api.routers.credits.get_person_profile", query),
+        patch("api.routers.credits.get_person_timeline", query),
+    ):
+        response = test_client.get(f"/api/credits/person/{path}{suffix}")
+
+    assert response.status_code == 404
+    query.assert_not_awaited()
+
+
+@pytest.mark.parametrize("safe", ENCODINGS)
+def test_collaborators_takes_an_id_with_a_slash(test_client: TestClient, safe: str) -> None:
+    seen: list[str] = []
+
+    async def identity(_driver: Any, artist_id: str) -> dict[str, Any] | None:
+        seen.append(artist_id)
+        return None
+
+    with (
+        patch("api.routers.explore._neo4j_driver", object()),
+        patch("api.routers.explore.collaborator_queries.get_artist_identity", identity),
+    ):
+        response = test_client.get(f"/api/collaborators/{quote('AC/DC', safe=safe)}")
+
+    assert seen == ["AC/DC"]
+    assert response.status_code == 404
+
+
+@pytest.mark.parametrize("path", [*DOT_PATHS, ""])
+def test_collaborators_refuses_dot_segments_and_an_empty_id(test_client: TestClient, path: str) -> None:
+    identity = AsyncMock()
+    with (
+        patch("api.routers.explore._neo4j_driver", object()),
+        patch("api.routers.explore.collaborator_queries.get_artist_identity", identity),
+    ):
+        response = test_client.get(f"/api/collaborators/{path}")
+
+    assert response.status_code == 404
+    assert response.json() == {"detail": "Not Found"}
+    identity.assert_not_awaited()
+
+
+def test_contracts_declare_the_slash_routes() -> None:
+    root = Path(__file__).parents[1] / "api/contracts"
+    explorer = json.loads((root / "graph-explorer/v1/routes.json").read_text())["operations"]
+    mcp = json.loads((root / "mcp-server/v1/routes.json").read_text())["operations"]
+    assert explorer["credits_person"]["path"] == "/api/credits/person/{name:path}"
+    assert explorer["credits_profile"]["path"] == "/api/credits/person/{name:path}/profile"
+    assert explorer["credits_timeline"]["path"] == "/api/credits/person/{name:path}/timeline"
+    assert explorer["collaborators"]["path"] == "/api/collaborators/{artist_id:path}"
+    assert mcp["collaborators"]["path"] == "/api/collaborators/{artist_id:path}"
