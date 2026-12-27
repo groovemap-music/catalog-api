@@ -1068,7 +1068,7 @@ class TestSearchQueryAsyncFunctions:
 
         mock_cursor = AsyncMock()
         mock_cursor.fetchall = AsyncMock(return_value=[])
-        mock_cursor.fetchone = AsyncMock(return_value={"total": 0})
+        mock_cursor.fetchone = AsyncMock(return_value={"total": 3})
         mock_cursor.__aenter__ = AsyncMock(return_value=mock_cursor)
         mock_cursor.__aexit__ = AsyncMock(return_value=False)
 
@@ -1089,7 +1089,7 @@ class TestSearchQueryAsyncFunctions:
             result = await execute_search(mock_pool, mock_valkey, "blue", ["artist"], [], None, None, 20, 0)
 
         assert result["query"] == "blue"
-        assert result["total"] == 0
+        assert result["total"] == 3
         assert "facets" in result
         assert "results" in result
         assert "pagination" in result
@@ -1170,13 +1170,44 @@ class TestSearchQueryAsyncFunctions:
         mock_pool = self._db_mocks()
         mock_valkey = AsyncMock()
         mock_valkey.get = AsyncMock(return_value=None)
-        mock_valkey.setex = AsyncMock(side_effect=ValkeyConnectionError("Connection refused"))
+        failing_write = AsyncMock(side_effect=ValkeyConnectionError("Connection refused"))
 
-        with patch("api.queries.search_queries.execute_sql", new_callable=AsyncMock):
+        with (
+            patch("api.queries.search_queries.execute_sql", new_callable=AsyncMock),
+            patch("api.queries.search_queries.store_within_budget", failing_write),
+        ):
             result = await execute_search(mock_pool, mock_valkey, "blue", ["artist"], [], None, None, 20, 0)
 
         assert result["query"] == "blue"
-        mock_valkey.setex.assert_awaited_once()
+        failing_write.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_execute_search_does_not_cache_an_answer_with_no_hit(self) -> None:
+        """A query that matches nothing is cheap to recompute, so it never takes a slot in the shared store."""
+        from api.queries.search_queries import execute_search
+
+        mock_pool = self._db_mocks()
+        mock_valkey = AsyncMock()
+        mock_valkey.get = AsyncMock(return_value=None)
+
+        with patch("api.queries.search_queries.execute_sql", new_callable=AsyncMock):
+            result = await execute_search(mock_pool, mock_valkey, "x" * 400, ["artist"], [], None, None, 20, 0)
+
+        assert result["total"] == 0
+        mock_valkey.setex.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_search_route_refuses_a_query_over_500_characters(self) -> None:
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from api.routers import search as search_router
+
+        app = FastAPI()
+        app.include_router(search_router.router)
+        with patch.object(search_router, "_pool", None), TestClient(app) as client:
+            assert client.get("/api/search", params={"q": "q" * 501}).status_code == 422
+            assert client.get("/api/search", params={"q": "q" * 500}).status_code == 503  # past validation: the pool is absent
 
     @pytest.mark.asyncio
     async def test_execute_search_treats_corrupt_cache_entry_as_miss(self) -> None:

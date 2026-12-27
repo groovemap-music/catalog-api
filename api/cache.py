@@ -9,6 +9,7 @@ from typing import Any
 
 import structlog
 
+from api.cache_budget import store_within_budget
 from api.telemetry import CACHE_RECOMMEND, cache_get, record_cache_write_failure
 from api.valkey_keys import valkey_pattern, with_legacy_patterns
 
@@ -41,6 +42,19 @@ class RecommendCache:
         """Cache a value with TTL. Best-effort: a failure is counted and warned about, never raised."""
         try:
             await self._valkey.set(key, json.dumps(value, default=str), ex=ttl or self._default_ttl)
+        except Exception as exc:
+            record_cache_write_failure(self._cache, exc)
+
+    async def set_within_budget(self, key: str, value: dict[str, Any], ttl: int | None = None) -> None:
+        """Like :meth:`set`, for a key an anonymous caller can mint: the write is skipped once the key budget is spent."""
+        try:
+            await store_within_budget(
+                self._valkey,
+                cache=self._cache,
+                key=key,
+                value=json.dumps(value, default=str),
+                ttl=ttl or self._default_ttl,
+            )
         except Exception as exc:
             record_cache_write_failure(self._cache, exc)
 

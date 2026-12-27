@@ -425,7 +425,7 @@ ever carries an identifier, a cache key, or free text.
 | `groovemap.api.sync.duration` | `outcome` (`completed`, `failed`, `cancelled`) |
 | `groovemap.api.cache` | `outcome` (`hit`, `miss`), `cache` (the logical Valkey cache) |
 | `groovemap.api.cache.budget_evictions` | `cache`. An entry removed so a costlier result could take its slot in a full budget. A state of the cache, not a failure: a steady rate means the cache is churning toward heavier entries, and a rate that stays high means callers keep arriving with results heavier than what is stored |
-| `groovemap.api.cache.budget_full` | `cache` (the logical Valkey cache). A write skipped because that cache already holds its key budget (10,000 live keys of at most 10 KB; 100 keys of at most 1 MB for strata). A state of the cache, not a Valkey failure: it is never counted under `write_failures` and never logged. An entity with fewer than 500 releases is not stored and never counts here, so a sustained rate means the budget is full of entities that are expensive to recompute: alert when it stays above zero for 15 minutes |
+| `groovemap.api.cache.budget_full` | `cache` (the logical Valkey cache). A write skipped because that cache already holds its key budget (the cache's entry in the table below). A state of the cache, not a Valkey failure: it is never counted under `write_failures` and never logged. An entity with fewer than 500 releases is not stored and never counts here, so a sustained rate means the budget is full of entities that are expensive to recompute: alert when it stays above zero for 15 minutes |
 | `groovemap.api.cache.write_failures` | `cache` (the logical Valkey cache), `error.type` (the exception class) |
 | `groovemap.api.nlq.requests` | `outcome` (`success`, `cached`, `error`, `invalid`, `unavailable`) |
 | `groovemap.api.activity_events` | `event_type` (the version 1 event vocabulary, plus `impression`) |
@@ -435,7 +435,27 @@ ever carries an identifier, a cache key, or free text.
 Explore, trends and strata store a result only for an entity with at least 500 releases (its release count, or for trends the releases its yearly counts add up to; never a measured latency, which a client could raise with load), so a client walking cheap names cannot spend the slots: without the rule one client walking
 100 cheap artist ids held every strata slot for 24 h and left heavy roots recomputed on every request.
 
-Each cache keeps its live keys scored by expiry and, in a second sorted set (`<prefix>budget:<cache>:cost`), by that same cost. When the key budget is full, a write whose cost is strictly greater than the lightest live entry's removes that entry and takes its slot (`groovemap.api.cache.budget_evictions`); a write of equal or lower cost is skipped as before (`budget_full`). So a client that fills the 100 strata slots with real roots of 500+ releases cannot keep a heavy root such as Bowie out for the rest of the 24 h TTL, and a cheaper root can never push out a heavier one. The key budget, the value size cap and the worst-case bytes are unchanged; concurrent writers can overshoot by about their own number, as before, because the claim on the lightest entry is a single `ZREM` and only one writer wins it. An import's invalidation drops the cost set with the index. The response is the same either way; only the cache hit rate differs.
+Every cache a request can fill is declared once, in `BUDGETS` in `api/cache_budget.py`, and writes through this budget. The default store is `--maxmemory 512mb`, `noeviction`, shared with sessions, revocations, 2FA challenges and the login lock, so the declared maxima (keys × value bytes, plus 1 KiB of key and index overhead per key) add up to about 241 MiB, under a ceiling of half the store. `tests/test_cache_budget_total.py` fails if the sum passes the ceiling, if a call sets its own limit, or if a direct `set`/`setex` appears in `api/` outside its commented allowlist of fixed keys, auth state and signed-in-only writes.
+
+| Cache | Keys | Bytes per value | Before |
+| --- | --- | --- | --- |
+| Explore | 4,000 | 10 KB | 10,000 × 10 KB |
+| Trends | 4,000 | 10 KB | 10,000 × 10 KB |
+| Strata catalogs | 30 | 1 MB | 100 × 1 MB |
+| Strata shared personnel | 500 | 32 KB | unbounded |
+| Expand | 2,000 | 10 KB | 10,000 keys, no byte cap |
+| Search | 800 | 32 KB | unbounded |
+| Credits person | 500 | 32 KB | unbounded |
+| Credits role leaderboard | 1,000 | 10 KB | unbounded |
+| Label DNA | 500 | 16 KB | unbounded |
+| Similar labels | 500 | 8 KB | unbounded |
+| Network centrality, cluster (each) | 500 | 8 KB | unbounded |
+| Similar artists | 500 | 16 KB | unbounded |
+| NLQ suggestions | 1,000 | 4 KB | unbounded |
+
+The 30 strata slots hold the 30 heaviest roots (a heavier root evicts the lightest held one, below). A strata catalog over 1 MB is answered uncached, as before. Fixed-key writes, auth state and signed-in-only writes are not budgeted.
+
+Each cache keeps its live keys scored by expiry and, in a second sorted set (`<prefix>budget:<cache>:cost`), by that same cost. When the key budget is full, a write whose cost is strictly greater than the lightest live entry's removes that entry and takes its slot (`groovemap.api.cache.budget_evictions`); a write of equal or lower cost is skipped as before (`budget_full`). So a client that fills the 30 strata slots with real roots of 500+ releases cannot keep a heavy root such as Bowie out for the rest of the 24 h TTL, and a cheaper root can never push out a heavier one. The key budget, the value size cap and the worst-case bytes are unchanged; concurrent writers can overshoot by about their own number, as before, because the claim on the lightest entry is a single `ZREM` and only one writer wins it. An import's invalidation drops the cost set with the index. The response is the same either way; only the cache hit rate differs.
 
 Cache writes are best-effort: a failed write never fails the request. Each one increments
 `groovemap.api.cache.write_failures` and logs a `Cache write failed` warning, at most once a

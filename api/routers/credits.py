@@ -9,6 +9,7 @@ from common.credit_roles import ALL_CATEGORIES
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse
 
+from api.cache_budget import store_within_budget
 from api.limiter import limiter
 from api.models import (
     ConnectionEntry,
@@ -127,6 +128,7 @@ async def person_profile(
 # just uncached (the Valkey instance is shared with auth state and is noeviction).
 _CREDITS_PAGE_DEFAULT = 100
 _CREDITS_CACHE_MIN_TOTAL = 2000
+# The person key carries the caller's name, so the cache lives under the shared key budget (gm-catalog-api-53q1).
 _CREDITS_CACHE_MAX_PAGES = 20
 
 
@@ -189,7 +191,14 @@ async def person_credits(
 
     if _valkey and cacheable and total >= _CREDITS_CACHE_MIN_TOTAL:
         try:
-            await _valkey.setex(cache_key, _CREDITS_CACHE_TTL, json.dumps(response_data, default=str))
+            await store_within_budget(
+                _valkey,
+                cache=CACHE_CREDITS_PERSON,
+                key=cache_key,
+                value=json.dumps(response_data, default=str),
+                ttl=_CREDITS_CACHE_TTL,
+                cost=total,
+            )
         except Exception as exc:
             record_cache_write_failure(CACHE_CREDITS_PERSON, exc)
 
@@ -257,7 +266,13 @@ async def role_leaderboard(
 
     if _valkey:
         try:
-            await _valkey.setex(cache_key, _CREDITS_CACHE_TTL, json.dumps(response_data, default=str))
+            await store_within_budget(
+                _valkey,
+                cache=CACHE_CREDITS_LEADERBOARD,
+                key=cache_key,
+                value=json.dumps(response_data, default=str),
+                ttl=_CREDITS_CACHE_TTL,
+            )
         except Exception as exc:
             record_cache_write_failure(CACHE_CREDITS_LEADERBOARD, exc)
 

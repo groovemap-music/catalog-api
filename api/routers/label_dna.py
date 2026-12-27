@@ -8,6 +8,7 @@ import structlog
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse
 
+from api.cache_budget import store_within_budget
 from api.limiter import limiter
 from api.models import (
     DecadeCount,
@@ -45,6 +46,7 @@ _neo4j_driver: Any = None
 _valkey: Any = None
 
 # Valkey cache TTL for label DNA (24 hours — data changes only on import)
+# Both keys carry the caller's label id, so these caches live under the shared key budget (gm-catalog-api-53q1).
 _LABEL_DNA_CACHE_TTL = 86400
 
 
@@ -167,7 +169,14 @@ async def _build_dna(label_id: str) -> tuple[LabelDNA | None, str]:
     # Cache the result so compare and subsequent /dna calls are instant
     if _valkey:
         try:
-            await _valkey.setex(cache_key, _LABEL_DNA_CACHE_TTL, json.dumps(dna.model_dump(), default=str))
+            await store_within_budget(
+                _valkey,
+                cache=CACHE_LABEL_DNA,
+                key=cache_key,
+                value=json.dumps(dna.model_dump(), default=str),
+                ttl=_LABEL_DNA_CACHE_TTL,
+                cost=release_count,
+            )
         except Exception as exc:
             record_cache_write_failure(CACHE_LABEL_DNA, exc)
 
@@ -249,7 +258,14 @@ async def similar_labels(
     # Cache the result
     if _valkey:
         try:
-            await _valkey.setex(cache_key, _LABEL_DNA_CACHE_TTL, json.dumps(response_data, default=str))
+            await store_within_budget(
+                _valkey,
+                cache=CACHE_LABEL_SIMILAR,
+                key=cache_key,
+                value=json.dumps(response_data, default=str),
+                ttl=_LABEL_DNA_CACHE_TTL,
+                cost=identity["release_count"],
+            )
         except Exception as exc:
             record_cache_write_failure(CACHE_LABEL_SIMILAR, exc)
 

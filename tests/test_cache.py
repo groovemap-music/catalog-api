@@ -84,3 +84,17 @@ class TestRecommendCache:
         mock_valkey.scan = AsyncMock(side_effect=ConnectionError("down"))
         await cache.invalidate_user("user1")  # should not raise
         mock_valkey.scan.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_set_within_budget_swallows_a_valkey_failure() -> None:
+    """A write the store refuses is counted, never raised (gm-catalog-api-53q1)."""
+    from unittest.mock import AsyncMock, patch
+
+    from api.cache import RecommendCache
+
+    refusing = AsyncMock()
+    refusing.zrangebyscore = AsyncMock(side_effect=ConnectionError("down"))
+    with patch("api.cache.record_cache_write_failure") as failure:
+        await RecommendCache(refusing).set_within_budget("k", {"a": 1}, ttl=60)
+    assert failure.call_count == 1

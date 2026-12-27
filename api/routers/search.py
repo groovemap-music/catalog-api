@@ -104,12 +104,16 @@ async def _record_search(user_id: str, request_id: str, q: str, filters: list[st
     await activity.record_events(user_id, impressions)
 
 
+# mcp-server caps its `query` at the same 500; a person types the query, so a longer one is a 422.
+MAX_QUERY_LENGTH = 500
+
+
 @router.get("/api/search")
 @limiter.limit("30/minute")
 async def search(
     request: Request,  # noqa: ARG001 -- required by slowapi
     current_user: Annotated[dict[str, Any] | None, Depends(get_optional_user)] = None,
-    q: str = Query(..., min_length=3, description="Search query (minimum 3 characters)"),
+    q: str = Query(..., min_length=3, max_length=MAX_QUERY_LENGTH, description="Search query (3 to 500 characters)"),
     types: str = Query(
         default="artist,label,master,release",
         description="Comma-separated entity types to search",

@@ -18,11 +18,29 @@ the log.
 from __future__ import annotations
 
 import time
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import structlog
 
-from api.telemetry import record_cache_budget_evicted, record_cache_budget_full
+from api.telemetry import (
+    CACHE_CREDITS_LEADERBOARD,
+    CACHE_CREDITS_PERSON,
+    CACHE_EXPAND,
+    CACHE_EXPLORE,
+    CACHE_LABEL_DNA,
+    CACHE_LABEL_SIMILAR,
+    CACHE_NETWORK_CENTRALITY,
+    CACHE_NETWORK_CLUSTER,
+    CACHE_NLQ_SUGGESTIONS,
+    CACHE_RECOMMEND,
+    CACHE_SEARCH,
+    CACHE_STRATA,
+    CACHE_STRATA_PERSONNEL,
+    CACHE_TRENDS,
+    record_cache_budget_evicted,
+    record_cache_budget_full,
+)
 from api.valkey_keys import valkey_key
 
 
@@ -35,12 +53,58 @@ logger = structlog.get_logger(__name__)
 # A key longer than this is never stored: every part of it is chosen by the caller.
 MAX_KEY_LENGTH = 256
 
-# Live keys one cache may hold. At about 10 KB an entry this is on the order of 100 MB.
-DEFAULT_MAX_KEYS = 10_000
-
-# The largest value one entry may hold. Together with the key budget this bounds a cache in bytes, not
-# only in keys: 10,000 entries of at most 10 KB is 100 MB.
+# Fallback for a cache with no entry in BUDGETS (a test double, say). Every cache a request can fill has one.
+DEFAULT_MAX_KEYS = 1_000
 DEFAULT_MAX_VALUE_BYTES = 10_240
+
+
+@dataclass(frozen=True)
+class Budget:
+    """How many live keys a cache may hold and the largest value of each."""
+
+    max_keys: int
+    max_value_bytes: int
+
+
+# The one place the size of every cache a caller can fill is set. A cache that is not here has no declared maximum, and
+# tests/test_cache_budget_total.py fails on a call that is not listed, on a call that sets its own limits, and on a
+# total above ANONYMOUS_CACHE_CEILING_BYTES. Together they must leave the default store (deployment's
+# ``--maxmemory 512mb``, ``noeviction``, shared with sessions, revocations, 2FA challenges and the login lock) with
+# clear headroom, so a flood of distinct requests can never crowd those out (gm-catalog-api-53q1).
+BUDGETS: dict[str, Budget] = {
+    CACHE_EXPLORE: Budget(4_000, 10_240),
+    CACHE_TRENDS: Budget(4_000, 10_240),
+    CACHE_STRATA: Budget(30, 1_048_576),  # a heavy root's catalog; a larger one is answered uncached
+    CACHE_STRATA_PERSONNEL: Budget(500, 32_768),
+    CACHE_EXPAND: Budget(2_000, 10_240),
+    CACHE_SEARCH: Budget(800, 32_768),
+    CACHE_CREDITS_PERSON: Budget(500, 32_768),
+    CACHE_CREDITS_LEADERBOARD: Budget(1_000, 10_240),
+    CACHE_LABEL_DNA: Budget(500, 16_384),
+    CACHE_LABEL_SIMILAR: Budget(500, 8_192),
+    CACHE_NETWORK_CENTRALITY: Budget(500, 8_192),
+    CACHE_NETWORK_CLUSTER: Budget(500, 8_192),
+    CACHE_RECOMMEND: Budget(500, 16_384),
+    CACHE_NLQ_SUGGESTIONS: Budget(1_000, 4_096),
+}
+
+# What one live key costs beyond its value: the key (up to MAX_KEY_LENGTH), its entry in the keyspace, and its entries
+# in the index and cost sorted sets. Rounded up.
+KEY_OVERHEAD_BYTES = 1_024
+
+# The default store is 512 MiB. Half of it is the most the caches may be able to take, so sessions have the rest.
+SHARED_STORE_BYTES = 512 * 1024 * 1024
+ANONYMOUS_CACHE_CEILING_BYTES = SHARED_STORE_BYTES // 2
+
+
+def budget_for(cache: str) -> Budget:
+    """The declared budget of ``cache``."""
+    return BUDGETS.get(cache, Budget(DEFAULT_MAX_KEYS, DEFAULT_MAX_VALUE_BYTES))
+
+
+def worst_case_bytes() -> int:
+    """The most every declared cache can hold at once, overhead included."""
+    return sum(b.max_keys * (b.max_value_bytes + KEY_OVERHEAD_BYTES) for b in BUDGETS.values())
 
 
 def index_key(cache: str) -> str:
@@ -95,8 +159,8 @@ async def store_within_budget(
     key: str,
     value: str | bytes,
     ttl: int,
-    max_keys: int = DEFAULT_MAX_KEYS,
-    max_value_bytes: int = DEFAULT_MAX_VALUE_BYTES,
+    max_keys: int | None = None,
+    max_value_bytes: int | None = None,
     cost: int | None = None,
     min_cost: int = 0,
 ) -> bool:
@@ -123,6 +187,9 @@ async def store_within_budget(
     displaces anything, so a cheaper result cannot push out a heavier one and equal results do not churn. A write
     without a ``cost`` counts as cost ``0``: it never evicts, and it is the first to go.
     """
+    declared = budget_for(cache)
+    max_keys = declared.max_keys if max_keys is None else max_keys
+    max_value_bytes = declared.max_value_bytes if max_value_bytes is None else max_value_bytes
     size = len(value.encode("utf-8")) if isinstance(value, str) else len(value)
     if len(key) > MAX_KEY_LENGTH or size > max_value_bytes:
         return False

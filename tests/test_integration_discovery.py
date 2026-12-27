@@ -25,6 +25,7 @@ OTHER_LANES = {
     "tests/test_session_end_real.py": "needs a real Valkey beside PostgreSQL: scripts/test-integration-valkey.sh (just integration-valkey)",
     "tests/test_credential_change_ordering_real.py": "needs a real Valkey beside PostgreSQL: scripts/test-integration-valkey.sh (just integration-valkey)",
     "tests/test_login_throttle_real.py": "runs the login throttle's Lua on a real Valkey: scripts/test-integration-valkey.sh (just integration-valkey)",
+    "tests/test_anonymous_cache_flood_real.py": "floods the anonymous caches against a real 4 MB noeviction Valkey and checks sessions still write: scripts/test-integration-valkey.sh (just integration-valkey)",
 }
 
 
