@@ -1,15 +1,22 @@
-"""CLI tool for managing admin accounts.
+"""Operator CLI for accounts: create or promote an operator, reset a password, demote, list.
 
 Usage:
-    catalog-admin-setup --email admin@example.com          # prompts for the password
+    catalog-admin-setup --email admin@example.com            # create an operator, or promote an account
+    catalog-admin-setup --reset-password user@example.com    # new password; roles stay as they are
+    catalog-admin-setup --demote admin@example.com           # remove operator rights; the account stays
     catalog-admin-setup --list
 
-The password may also come from the ADMIN_PASSWORD (or ADMIN_PASSWORD_FILE)
-environment variable for non-interactive/scripted use. A bare --password
-CLI argument is intentionally NOT offered: command-line arguments are
-world-readable via /proc/*/cmdline for the life of the process and land
-verbatim in shell history, leaking the highest-privilege credential in the
-system.
+``--email`` and ``--reset-password`` prompt for the password. It may also come from the
+ADMIN_PASSWORD (or ADMIN_PASSWORD_FILE) environment variable for non-interactive/scripted use.
+A bare --password CLI argument is intentionally NOT offered: command-line arguments are
+world-readable via /proc/*/cmdline for the life of the process and land verbatim in shell
+history.
+
+Every password this tool writes to an existing account ends every session of that account, as a
+change or reset through the API does: ``password_changed_at`` is set, every app token is revoked,
+and the ``password_changed`` marker is stamped in Valkey (so the CLI needs the API's VALKEY_*
+settings). If Valkey cannot take the marker, nothing is changed. Granting operator rights is only
+ever ``--email``: ``--reset-password`` never touches ``is_admin`` (gm-catalog-api-l620).
 """
 
 from __future__ import annotations
@@ -17,13 +24,29 @@ from __future__ import annotations
 import argparse
 import getpass
 import sys
+from dataclasses import dataclass
 from os import getenv
+from typing import Any
 
 import psycopg
-from common.config import get_secret, parse_postgres_host_port
+import valkey
+from common.config import get_secret, get_valkey_url, parse_postgres_host_port
+from valkey.exceptions import ValkeyError
 
-from api.auth import _hash_password
+from api.admin_auth import longest_token_lifetime_seconds
+from api.auth import (
+    REVOKE_APP_TOKENS_SQL,
+    SET_PASSWORD_SQL,
+    _hash_password,
+    credential_timestamp,
+    password_changed_key,
+    password_changed_marker_value,
+)
 from api.password_policy import check_new_password
+
+
+class AdminSetupError(Exception):
+    """A refused operation; the message is printed for the operator and nothing was changed."""
 
 
 def _build_conninfo() -> str:
@@ -37,22 +60,138 @@ def _build_conninfo() -> str:
     return f"host={host} port={port} user={user} password={password} dbname={database}"
 
 
-def add_admin(conninfo: str, email: str, password: str) -> None:
-    """Insert or promote an admin account in the users table."""
+def _jwt_expire_minutes() -> int:
+    try:
+        return int(getenv("JWT_EXPIRE_MINUTES", "30"))
+    except ValueError:
+        return 30
+
+
+@dataclass
+class SessionRevoker:
+    """Stamps ``password_changed:{user}`` the way the API's password change does.
+
+    Every JWT issued at or before the stamp is refused (``api.auth.token_revocation_reason``). The TTL
+    outlives the longest token the API issues, so no session survives by outlasting the marker.
+    """
+
+    client: Any
+    ttl_seconds: int
+
+    @classmethod
+    def from_env(cls) -> SessionRevoker:
+        """The Valkey the API uses (VALKEY_HOST, VALKEY_PORT, VALKEY_PASSWORD[_FILE], VALKEY_DB, VALKEY_TLS)."""
+        client = valkey.Valkey.from_url(get_valkey_url(), decode_responses=True, socket_connect_timeout=5, socket_timeout=5)
+        return cls(client=client, ttl_seconds=longest_token_lifetime_seconds(_jwt_expire_minutes()))
+
+    def stamp(self, user_id: str) -> None:
+        self.client.setex(password_changed_key(user_id), self.ttl_seconds, password_changed_marker_value(credential_timestamp()))
+
+
+def _stamp_or_refuse(revoker: SessionRevoker, user_id: str) -> None:
+    """Stamp before the commit: a rejected stamp raises, so the transaction rolls back and nothing changes."""
+    try:
+        revoker.stamp(user_id)
+    except (ValkeyError, OSError) as exc:
+        raise AdminSetupError(
+            f"Could not reach Valkey to sign the account out everywhere ({type(exc).__name__}); nothing was changed. "
+            "Run this where the API's VALKEY_* settings apply."
+        ) from exc
+
+
+def _restamp(revoker: SessionRevoker, user_id: str) -> None:
+    """After the commit, stamp again so a sign-in that read the old hash during the commit is refused too.
+
+    Mirrors the API's post-commit re-stamp (``_commit_password_change``). The first stamp already ended
+    every earlier session, so a failure here is reported, not fatal.
+    """
+    try:
+        revoker.stamp(user_id)
+    except (ValkeyError, OSError) as exc:
+        print(f"⚠️ Post-commit session re-stamp failed ({type(exc).__name__}); earlier sessions are already signed out.")
+
+
+def _write_password(cur: Any, revoker: SessionRevoker, user_id: str, hashed: str) -> None:
+    """The API's password write, inside the caller's transaction: hash, app tokens, session marker."""
+    cur.execute(SET_PASSWORD_SQL, (hashed, user_id))
+    cur.execute(REVOKE_APP_TOKENS_SQL, (user_id,))
+    _stamp_or_refuse(revoker, user_id)
+
+
+def add_admin(conninfo: str, email: str, password: str, revoker: SessionRevoker) -> None:
+    """Create an operator account, or promote an existing account to operator and set its password.
+
+    This is the one command that grants operator rights. For an existing account the password write
+    signs out every session and revokes every app token, as any password change does.
+    """
+    email = email.strip().lower()
     check_new_password(password, email)
     hashed = _hash_password(password)
 
-    upsert_sql = """
-        INSERT INTO users (email, hashed_password, is_admin, is_active)
-        VALUES (%s, %s, TRUE, TRUE)
-        ON CONFLICT (email) DO UPDATE SET
-            hashed_password = EXCLUDED.hashed_password,
-            is_admin = TRUE,
-            updated_at = NOW()
-    """
+    user_id: str | None = None
     with psycopg.connect(conninfo) as conn, conn.cursor() as cur:
-        cur.execute(upsert_sql, (email.strip().lower(), hashed))
-    print(f"✅ Admin account '{email}' created/updated successfully.")
+        cur.execute("SELECT id, is_admin, is_active FROM users WHERE email = %s FOR UPDATE", (email,))
+        row = cur.fetchone()
+        if row is None:
+            cur.execute(
+                "INSERT INTO users (email, hashed_password, is_admin, is_active) VALUES (%s, %s, TRUE, TRUE)",
+                (email, hashed),
+            )
+            message = f"✅ Operator account '{email}' created."
+        else:
+            user_id, was_admin, is_active = str(row[0]), bool(row[1]), bool(row[2])
+            cur.execute("UPDATE users SET is_admin = TRUE, updated_at = NOW() WHERE id = %s::uuid", (user_id,))
+            _write_password(cur, revoker, user_id, hashed)
+            action = "password set" if was_admin else "promoted to operator and its password set"
+            message = f"✅ Account '{email}' {action}; every session and app token of the account was revoked."
+            if not is_active:
+                message += " The account is deactivated, so it cannot sign in."
+    if user_id is not None:
+        _restamp(revoker, user_id)
+    print(message)
+
+
+def reset_password(conninfo: str, email: str, password: str, revoker: SessionRevoker) -> None:
+    """Set a new password for any existing account, leaving its roles exactly as they are.
+
+    The reset path when password-reset email is not configured. Signs out every session and revokes every
+    app token of the account. Never creates an account and never changes ``is_admin``.
+    """
+    email = email.strip().lower()
+    check_new_password(password, email)
+    hashed = _hash_password(password)
+
+    with psycopg.connect(conninfo) as conn, conn.cursor() as cur:
+        cur.execute("SELECT id, is_admin, is_active FROM users WHERE email = %s FOR UPDATE", (email,))
+        row = cur.fetchone()
+        if row is None:
+            raise AdminSetupError(f"No account '{email}'")
+        user_id, is_admin, is_active = str(row[0]), bool(row[1]), bool(row[2])
+        _write_password(cur, revoker, user_id, hashed)
+    _restamp(revoker, user_id)
+    role = "operator" if is_admin else "user"
+    message = f"✅ Password for '{email}' reset (role unchanged: {role}); every session and app token of the account was revoked."
+    if not is_active:
+        message += " The account is deactivated, so it cannot sign in."
+    print(message)
+
+
+def demote_admin(conninfo: str, email: str) -> None:
+    """Remove operator rights from an account. The account, its password and its sessions stay.
+
+    Admin tokens stop working at once: every admin request re-reads ``is_admin`` (``require_admin``).
+    """
+    email = email.strip().lower()
+    with psycopg.connect(conninfo) as conn, conn.cursor() as cur:
+        cur.execute("UPDATE users SET is_admin = FALSE, updated_at = NOW() WHERE email = %s AND is_admin RETURNING id", (email,))
+        if cur.fetchone() is None:
+            cur.execute("SELECT 1 FROM users WHERE email = %s", (email,))
+            raise AdminSetupError(f"'{email}' is not an operator" if cur.fetchone() else f"No account '{email}'")
+        cur.execute("SELECT count(*) FROM users WHERE is_admin AND is_active")
+        remaining = cur.fetchone()
+    print(f"✅ '{email}' is no longer an operator.")
+    if remaining is not None and int(remaining[0]) == 0:
+        print("⚠️ No active operator accounts remain; create one with --email.")
 
 
 def list_admins(conninfo: str) -> None:
@@ -73,49 +212,57 @@ def list_admins(conninfo: str) -> None:
 
 
 def _resolve_password() -> str:
-    """Resolve the admin password WITHOUT ever accepting it as a CLI argument.
+    """Resolve the new password WITHOUT ever accepting it as a CLI argument.
 
     Command-line arguments are world-readable via /proc/*/cmdline for the life
     of the process (`ps aux`, `docker container top`) and land verbatim in
-    shell history — for the highest-privilege account in the system, that is
-    an unconditional credential leak on every invocation.
+    shell history — an unconditional credential leak on every invocation.
     ADMIN_PASSWORD / ADMIN_PASSWORD_FILE (via the repo's standard `get_secret`
     Docker-secrets convention) covers scripted/non-interactive use; an
     interactive getpass prompt (never echoed, never in argv or history)
     covers everything else.
     """
-    return get_secret("ADMIN_PASSWORD") or getpass.getpass("Admin password (min 12 chars): ")
+    return get_secret("ADMIN_PASSWORD") or getpass.getpass("New password (min 12 chars): ")
 
 
 def main() -> None:
     """Entry point for the catalog-admin-setup CLI tool."""
     parser = argparse.ArgumentParser(
         prog="catalog-admin-setup",
-        description="Manage catalog-api administrator accounts.",
+        description="Manage catalog-api accounts: operators, password resets.",
     )
-    parser.add_argument("--email", metavar="EMAIL", help="Admin email address")
-    parser.add_argument("--list", action="store_true", help="List existing admin accounts")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--email", metavar="EMAIL", help="Create an operator account, or promote an existing account to operator; sets its password")
+    action.add_argument("--reset-password", metavar="EMAIL", help="Set a new password for an existing account; its roles stay unchanged")
+    action.add_argument("--demote", metavar="EMAIL", help="Remove operator rights from an account")
+    action.add_argument("--list", action="store_true", help="List existing operator accounts")
 
     args = parser.parse_args()
 
-    if not args.list and not args.email:
+    if not (args.list or args.email or args.reset_password or args.demote):
         parser.print_help()
         sys.exit(1)
 
     conninfo = _build_conninfo()
 
-    if args.list:
-        list_admins(conninfo)
-        return
-
-    password = _resolve_password()
     try:
-        check_new_password(password, args.email)
-    except ValueError as exc:
+        if args.list:
+            list_admins(conninfo)
+            return
+        if args.demote:
+            demote_admin(conninfo, args.demote)
+            return
+
+        email = args.email or args.reset_password
+        password = _resolve_password()
+        check_new_password(password, email)
+        if args.email:
+            add_admin(conninfo, email, password, SessionRevoker.from_env())
+        else:
+            reset_password(conninfo, email, password, SessionRevoker.from_env())
+    except (AdminSetupError, ValueError) as exc:
         print(f"❌ {exc}.")
         sys.exit(1)
-
-    add_admin(conninfo, args.email, password)
 
 
 if __name__ == "__main__":

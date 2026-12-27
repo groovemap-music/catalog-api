@@ -42,7 +42,7 @@ def _sign_jwt(claims: dict[str, Any], secret: str = SECRET) -> str:
     return f"{header}.{body}.{sig}"
 
 
-def _access_token(*, jti: str = "jti-1", iat: int = 1_000, sub: str = "user-1") -> str:
+def _access_token(*, jti: str = "jti-1", iat: int = 1_000, sub: str = "00000000-0000-4000-8000-0000000000a1") -> str:
     return _sign_jwt({"sub": sub, "email": "x@y.com", "exp": 9_999_999_999, "iat": iat, "jti": jti})
 
 
@@ -81,7 +81,7 @@ async def test_nlq_rejects_token_invalidated_by_password_change() -> None:
     """A token issued before a password change must not resolve to a user."""
     from api.routers import nlq as nlq_router
 
-    valkey = _valkey_returning({"password_changed:user-1": "2000"})
+    valkey = _valkey_returning({"password_changed:00000000-0000-4000-8000-0000000000a1": "2000"})
     nlq_router.configure(nlq_router.NLQConfig(), engine=None, valkey=valkey, jwt_secret=SECRET)
 
     assert await nlq_router._extract_user_id(_fake_request(_access_token(iat=1_000))) is None
@@ -92,7 +92,7 @@ async def test_nlq_rejects_token_issued_in_the_same_second_as_password_change() 
     """Boundary: the comparison is inclusive (issued_at <= changed_at)."""
     from api.routers import nlq as nlq_router
 
-    valkey = _valkey_returning({"password_changed:user-1": "2000"})
+    valkey = _valkey_returning({"password_changed:00000000-0000-4000-8000-0000000000a1": "2000"})
     nlq_router.configure(nlq_router.NLQConfig(), engine=None, valkey=valkey, jwt_secret=SECRET)
 
     assert await nlq_router._extract_user_id(_fake_request(_access_token(iat=2_000))) is None
@@ -103,10 +103,10 @@ async def test_nlq_accepts_token_issued_after_password_change() -> None:
     """A token minted after the change is still valid — revocation is not a blanket ban."""
     from api.routers import nlq as nlq_router
 
-    valkey = _valkey_returning({"password_changed:user-1": "2000"})
+    valkey = _valkey_returning({"password_changed:00000000-0000-4000-8000-0000000000a1": "2000"})
     nlq_router.configure(nlq_router.NLQConfig(), engine=None, valkey=valkey, jwt_secret=SECRET)
 
-    assert await nlq_router._extract_user_id(_fake_request(_access_token(iat=2_001))) == "user-1"
+    assert await nlq_router._extract_user_id(_fake_request(_access_token(iat=2_001))) == "00000000-0000-4000-8000-0000000000a1"
 
 
 @pytest.mark.asyncio
@@ -117,7 +117,7 @@ async def test_nlq_accepts_live_token() -> None:
     valkey = _valkey_returning({})
     nlq_router.configure(nlq_router.NLQConfig(), engine=None, valkey=valkey, jwt_secret=SECRET)
 
-    assert await nlq_router._extract_user_id(_fake_request(_access_token())) == "user-1"
+    assert await nlq_router._extract_user_id(_fake_request(_access_token())) == "00000000-0000-4000-8000-0000000000a1"
 
 
 @pytest.mark.asyncio
@@ -175,12 +175,12 @@ async def test_revoked_token_does_not_unlock_authenticated_tools() -> None:
     [
         ({}, None),
         ({"revoked:jti:jti-1": "1"}, REASON_REVOKED),
-        ({"password_changed:user-1": "2000"}, REASON_CREDENTIALS_CHANGED),
+        ({"password_changed:00000000-0000-4000-8000-0000000000a1": "2000"}, REASON_CREDENTIALS_CHANGED),
     ],
 )
 async def test_shared_helper_classifies_token_revocation(state: dict[str, Any], expected: str | None) -> None:
     """The single implementation every auth site delegates to."""
-    payload = {"sub": "user-1", "jti": "jti-1", "iat": 1_000}
+    payload = {"sub": "00000000-0000-4000-8000-0000000000a1", "jti": "jti-1", "iat": 1_000}
 
     assert await token_revocation_reason(payload, _valkey_returning(state)) == expected
 
@@ -188,7 +188,7 @@ async def test_shared_helper_classifies_token_revocation(state: dict[str, Any], 
 @pytest.mark.asyncio
 async def test_shared_helper_without_valkey_is_permissive() -> None:
     """No Valkey configured means no revocation store — tokens stand on signature alone."""
-    payload = {"sub": "user-1", "jti": "jti-1", "iat": 1_000}
+    payload = {"sub": "00000000-0000-4000-8000-0000000000a1", "jti": "jti-1", "iat": 1_000}
 
     assert await token_revocation_reason(payload, None) is None
 

@@ -205,8 +205,8 @@ async def test_extract_user_id_rejects_challenge_token() -> None:
     secret = "test-nlq-secret"
     nlq_router.configure(nlq_router.NLQConfig(), engine=None, valkey=None, jwt_secret=secret)
 
-    challenge = _sign_jwt({"sub": "user-1", "email": "x@y.com", "exp": 9_999_999_999, "type": "2fa_challenge"}, secret)
+    challenge = _sign_jwt({"sub": "00000000-0000-4000-8000-0000000000a1", "email": "x@y.com", "exp": 9_999_999_999, "type": "2fa_challenge"}, secret)
     assert await nlq_router._extract_user_id(_fake_request(challenge)) is None  # type: ignore[arg-type]
 
-    access = _sign_jwt({"sub": "user-1", "email": "x@y.com", "exp": 9_999_999_999}, secret)
-    assert await nlq_router._extract_user_id(_fake_request(access)) == "user-1"  # type: ignore[arg-type]
+    access = _sign_jwt({"sub": "00000000-0000-4000-8000-0000000000a1", "email": "x@y.com", "exp": 9_999_999_999}, secret)
+    assert await nlq_router._extract_user_id(_fake_request(access)) == "00000000-0000-4000-8000-0000000000a1"  # type: ignore[arg-type]

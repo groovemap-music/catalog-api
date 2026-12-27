@@ -13,7 +13,7 @@ import json
 import secrets
 from datetime import UTC, datetime, timedelta
 
-from api.auth import _verify_password, b64url_encode
+from api.auth import _verify_password, b64url_encode, credential_timestamp
 from api.valkey_keys import REVOKED_FALLBACK_TTL_SECONDS
 
 
@@ -36,8 +36,12 @@ def create_admin_token(
     email: str,
     jwt_secret: str,
     expire_minutes: int = ADMIN_TOKEN_EXPIRE_MINUTES,
+    issued_at: float | None = None,
 ) -> tuple[str, int]:
     """Create a HS256 JWT for an admin user.
+
+    ``issued_at`` is the moment the password was read, as for user tokens: a password change that commits
+    while the (slow) hash is checked must still revoke the token that check produces.
 
     Returns (token, expires_in_seconds).
     """
@@ -47,7 +51,7 @@ def create_admin_token(
         "email": email,
         "type": "admin",
         "exp": int(expire.timestamp()),
-        "iat": int(datetime.now(UTC).timestamp()),
+        "iat": issued_at if issued_at is not None else credential_timestamp(),
         "jti": f"admin:{secrets.token_hex(16)}",
     }
 

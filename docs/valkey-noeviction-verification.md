@@ -97,3 +97,26 @@ Two mutation checks confirmed the suite is not vacuous:
 - Suppressing the marker rejection inside the password transaction, so the change commits
   anyway, fails scenarios 8 and 9.
 - Changing the fake's message to `"OOM command not allowed…"` fails scenarios 1–5.
+
+## Sessions end with the account's password or status (2026-12-26, gm-catalog-api-l620)
+
+`tests/test_session_end_real.py` runs in the same lane, on the same throwaway PostgreSQL and
+Valkey, for gm-catalog-api-l620. Valkey is not filled here: it is the real store
+the API and `catalog-admin-setup` both write the `password_changed` marker to. Each scenario holds
+two sessions and an app token, drives the real app's routes, and reads the rows back.
+
+| Scenario (test) | What it proves |
+|---|---|
+| `test_reset_password_from_the_cli` | `catalog-admin-setup --reset-password` refuses both sessions and the app token (401), leaves `is_admin` false, revokes every app-token row and sets `password_changed_at`. The new password signs in at once and works; the old one gets 401; admin login stays 403 |
+| `test_promoting_with_email_is_the_explicit_grant_and_also_ends_every_session` | `--email` on an existing account grants operator rights and ends the same three credentials; `--demote` then refuses the live admin session (403) |
+| `test_change_password_through_the_api_then_sign_in_at_once` | After `change-password`, an immediate sign-in with the new password is 200 and its token works, and the earlier sessions and app token are 401 |
+| `test_erasure_ends_the_other_session_and_nothing_writes_afterwards` | Erasure with session 1: session 2 gets 401 on `/api/auth/me`, app-token mint, consent, activity events and export, and the app token gets 401 on consent and events. No row changes afterwards |
+| `test_deactivation_by_hand_ends_every_session_at_once` | `UPDATE users SET is_active = FALSE`: the same requests are all 401, no row changes, and sign-in is refused |
+
+Evidence, 2026-12-26 (local, darwin): `valkey/valkey:9-alpine` (Valkey 9.1.3, digest
+`sha256:bf09d58e96d6b4524a15396b65b242bbe18beebbcc15a04d8ee75ddac62fae0b`, set with
+`VALKEY_INTEGRATION_IMAGE`) and `postgres:19-alpine@sha256:cac45fb483caee3668946088a1c0532db89d5285c28dbfeac889b4068296e06f`
+(PostgreSQL 19.0): **5 passed**, no labelled container left. Against the code before the fix
+(`b92b2e2`) all 5 fail: the CLI has no reset, the immediate sign-in answers
+`401 Token invalidated by password change (revoked)`, and the erased and deactivated accounts'
+second session gets 200, 201 and 202.

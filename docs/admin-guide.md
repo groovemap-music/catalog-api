@@ -20,24 +20,53 @@ flowchart LR
     Analysis --> AdminAPI
 ```
 
-## Bootstrap an administrator
+## Operator accounts and password resets
 
-The packaged `catalog-admin-setup` command creates, lists, or updates administrators in
-PostgreSQL. It never accepts a password as a command-line argument. Interactive use prompts
-without echo; automation must supply `ADMIN_PASSWORD` or `ADMIN_PASSWORD_FILE`.
+The packaged `catalog-admin-setup` command manages accounts in PostgreSQL. It never accepts a
+password as a command-line argument. Interactive use prompts without echo; automation must
+supply `ADMIN_PASSWORD` or `ADMIN_PASSWORD_FILE`. The exact container invocation belongs in the
+deployment runbook; run it where the API's `POSTGRES_*` and `VALKEY_*` settings apply.
 
 ```bash
-catalog-admin-setup --email admin@example.com
-catalog-admin-setup --list
+catalog-admin-setup --email admin@example.com            # create an operator, or promote an account
+catalog-admin-setup --reset-password user@example.com    # reset any account's password; roles unchanged
+catalog-admin-setup --demote admin@example.com           # remove operator rights; the account stays
+catalog-admin-setup --list                               # list operators
 ```
 
-Passwords must contain at least eight characters. Running the create command for an existing
-email updates its password (and makes that account an administrator), which is the reset path
-when password-reset email is not configured (`RESEND_API_KEY` unset). The exact container invocation belongs in the deployment runbook.
+| Command | Changes `is_admin` | Writes a password | Ends the account's sessions |
+| --- | --- | --- | --- |
+| `--email` | Sets it (creates the account if it does not exist) | Yes | Yes, for an existing account |
+| `--reset-password` | Never | Yes | Yes |
+| `--demote` | Clears it | No | Admin sessions only (every admin request re-reads `is_admin`) |
+
+Granting operator rights is only ever `--email`. To reset a password, for an operator or an
+ordinary user, use `--reset-password`: it refuses an email with no account, never creates one,
+and leaves `is_admin` exactly as it was. This is the reset path when password-reset email is not
+configured (`RESEND_API_KEY` unset), which is what `POST /api/auth/reset-request` tells the user
+to ask for.
+
+Every password the command writes to an existing account does what a change through the API
+does: it sets `password_changed_at`, revokes every app token of the account, and stamps the
+`password_changed` session marker in Valkey, so every session issued before the reset is refused.
+The marker is stamped before the database commit; if Valkey cannot take it, the command exits 1
+with "nothing was changed" and the password stays as it was. The account can sign in with the new
+password straight away.
+
+New passwords must contain at least 12 characters and must not be on the common-password list
+(the same rule as registration, reset and change; see `api/README.md`).
 
 Self-service registration is off by default (`REGISTRATION_ENABLED=false`), so on a new install
-this command creates the first account; sign in with it, and the register endpoint stays closed
+`--email` creates the first account; sign in with it, and the register endpoint stays closed
 until you set `REGISTRATION_ENABLED=true`.
+
+## Deactivating an account
+
+There is no deactivation command. Setting `is_active = false` on a `users` row (by hand, or as
+account erasure does) ends every session of the account at once: every access token is checked
+against the account's row on each request, app tokens of an inactive account are refused, and
+admin requests re-read `is_active` too. Sign-in refuses the account with the ordinary
+`Incorrect email or password`.
 
 ## Authentication and audit
 

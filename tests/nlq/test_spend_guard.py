@@ -123,7 +123,7 @@ class TestDailyBudget:
     ) -> None:
         """One account at the rate limit could otherwise spend the whole day's budget and shut everyone out."""
         nlq_router._budget = DailyQueryBudget(3, per_user_limit=1)
-        other = {"Authorization": f"Bearer {make_test_jwt(user_id='someone-else')}"}
+        other = {"Authorization": f"Bearer {make_test_jwt(user_id='00000000-0000-4000-8000-0000000000e1')}"}
 
         first = test_client.post("/api/nlq/query", json=QUERY, headers=auth_headers)
         over = [test_client.post("/api/nlq/query", json=QUERY, headers=auth_headers) for _ in range(3)]
@@ -282,8 +282,8 @@ class TestRateLimit:
         """Keyed by user, so the limit follows the account rather than whichever address it sends from,
         and read from ``NLQ_RATE_LIMIT``, which used to be parsed but never applied."""
         nlq_router._nlq_config = NLQConfig(enabled=True, api_key="sk-test", rate_limit="1/minute")
-        alice = {"Authorization": f"Bearer {make_test_jwt(user_id='alice')}"}
-        bob = {"Authorization": f"Bearer {make_test_jwt(user_id='bob')}"}
+        alice = {"Authorization": f"Bearer {make_test_jwt(user_id='00000000-0000-4000-8000-0000000000a2')}"}
+        bob = {"Authorization": f"Bearer {make_test_jwt(user_id='00000000-0000-4000-8000-0000000000b2')}"}
 
         codes = [test_client.post("/api/nlq/query", json=QUERY, headers=who).status_code for who in (alice, alice, bob, bob)]
 

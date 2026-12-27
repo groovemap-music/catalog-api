@@ -271,13 +271,13 @@ def test_client(
 
     _extraction_analysis_router.configure(discogs_root=None, musicbrainz_root=None)
 
-    # Build a dedicated pool for require_admin DB verification that always returns
-    # {"is_admin": True} so admin-token tests pass without conflicting with
-    # per-test mock_cur.fetchone configuration.
+    # Build a dedicated pool for the per-request account checks (require_admin's is_admin, and
+    # validate_token's is_active for every access token) that always answers "an active admin",
+    # so token tests pass without conflicting with per-test mock_cur.fetchone configuration.
     _admin_verify_cur = create_autospec(AsyncCursor, instance=True, spec_set=True)
     _admin_verify_cur.__aenter__.return_value = _admin_verify_cur
     _admin_verify_cur.__aexit__.return_value = False
-    _admin_verify_cur.fetchone.return_value = {"is_admin": True}
+    _admin_verify_cur.fetchone.return_value = {"is_admin": True, "is_active": True}
     _admin_verify_conn = create_autospec(AsyncConnection, instance=True, spec_set=True)
     _admin_verify_conn.__aenter__.return_value = _admin_verify_conn
     _admin_verify_conn.__aexit__.return_value = False

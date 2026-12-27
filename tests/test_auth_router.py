@@ -1946,10 +1946,10 @@ class TestChallengeSurvivesPasswordChange:
         """
         from api.auth import _hash_password, decode_token
 
-        read_at: list[int] = []
+        read_at: list[float] = []
 
         async def _fetchone() -> dict[str, object]:
-            read_at.append(int(datetime.now(UTC).timestamp()))
+            read_at.append(datetime.now(UTC).timestamp())
             return {
                 "id": TEST_USER_ID,
                 "email": TEST_USER_EMAIL,

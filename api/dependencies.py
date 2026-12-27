@@ -5,6 +5,7 @@ import hmac
 from dataclasses import dataclass
 from enum import StrEnum, auto
 from typing import Annotated, Any, Literal
+from uuid import UUID
 
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -114,7 +115,43 @@ async def validate_token(
         )
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=detail, headers={"WWW-Authenticate": "Bearer"})
 
+    if kind is JwtKind.ACCESS:
+        await _require_active_account(str(user_id))
     return payload
+
+
+_SELECT_ACCOUNT_STATE = "SELECT is_active FROM users WHERE id = %s::uuid"
+
+
+async def _require_active_account(user_id: str) -> None:
+    """Refuse an access token whose account is gone or no longer active.
+
+    The token proves who signed in and when, not that the account still stands. Erasure and
+    deactivation both set ``is_active = false``; a token checked only against Valkey kept working
+    after either, and its holder could still read, export and write new personal data (gm-catalog-api-l620).
+    Reading the account here, at the one boundary every access token passes, ends every session the
+    moment that row commits, however the account was switched off (the erasure route, or an operator's
+    ``UPDATE`` by hand) and whichever process holds the session.
+
+    Admin tokens are checked by ``require_admin`` (``is_active`` and ``is_admin``); a 2FA challenge
+    becomes an access token only through this check. A database that cannot answer is never a pass: its
+    error reaches the app's dependency-outage handler (api/dependency_errors.py), a 503.
+    """
+    if _pool is None:
+        return
+    try:
+        UUID(user_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token", headers={"WWW-Authenticate": "Bearer"}) from exc
+    async with _pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(_SELECT_ACCOUNT_STATE, (user_id,))
+        row = await cur.fetchone()
+    if row is None or not row.get("is_active"):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Account is not active",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
 
 
 def rate_limit_subject(token: str) -> str | None:

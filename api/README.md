@@ -540,6 +540,25 @@ the rest.
 | POST   | `/api/auth/reset-request` | No            | 3/min      | Request a password reset email/link |
 | POST   | `/api/auth/reset-confirm` | No            | 5/min      | Confirm password reset with token   |
 
+Without `RESEND_API_KEY` no reset email can be sent, and `reset-request` answers `503` telling the
+user to ask the operator. The operator resets the password with
+`catalog-admin-setup --reset-password <email>`, which never changes the account's operator rights
+(`--email` is the separate command that creates or promotes an operator); see the
+[admin guide](../docs/admin-guide.md#operator-accounts-and-password-resets).
+
+**Every password write ends every session of the account.** `change-password`, `reset-confirm`
+and both CLI commands set `password_changed_at`, revoke every app token of the account, and stamp
+`password_changed:<user id>` in Valkey with the time of the change to the microsecond. Every JWT
+whose `iat` (also microseconds) is at or before it is refused. Signing in with the new password
+right after the change works; a sign-in that was already checking the old hash while the change
+committed answers `503` with `Retry-After: 1` and "please sign in again", never a claim that the
+password is wrong.
+
+**An account that is no longer active holds no session.** Every access token is checked against
+its account's `users` row on each request: once `is_active` is false (account erasure, or an
+operator's update by hand) every session of the account answers `401` ("Account is not active"),
+its app tokens are refused, and nothing it sends writes a row.
+
 ### Two-Factor Authentication (TOTP 2FA)
 
 Requires `ENCRYPTION_MASTER_KEY` to be configured. Setup, confirm, and disable require JWT
@@ -1769,7 +1788,7 @@ No endpoint or field is removed yet; all of the above remain readable and are st
 - **JWT revocation**: Logout blacklists the JWT's `jti` claim in Valkey with TTL matching the token expiry
 - **OAuth tokens encrypted at rest**: Discogs OAuth access tokens are encrypted with Fernet symmetric encryption using an HKDF-derived key from `ENCRYPTION_MASTER_KEY`
 - **TOTP 2FA**: Optional time-based one-time password with `pyotp`, Fernet-encrypted secrets, SHA-256 hashed recovery codes, brute-force lockout
-- **Password reset**: Valkey-backed tokens (15min TTL), anti-enumeration responses, session revocation on password change
+- **Password reset**: Valkey-backed tokens (15min TTL), anti-enumeration responses; every password write (API or `catalog-admin-setup`) signs out every session and revokes every app token of the account; an inactive account's sessions are refused on the next request (see [Password Reset](#password-reset))
 - **Rate limiting**: per-route slowapi limits held in process memory (for example register 3/min, login 5/min, sync 10/min, autocomplete 30/min; see the tables above); per-user sync cooldown (60s) in Valkey
 - **Security response headers**: `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Permissions-Policy`
 - **CORS**: Configurable via `CORS_ORIGINS` env var; when unset, only `http://localhost:3000` and `http://localhost:8003` are allowed
