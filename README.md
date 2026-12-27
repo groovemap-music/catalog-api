@@ -87,7 +87,7 @@ The wheel installs these commands. Each is documented in the
 | --- | --- |
 | `catalog-api` | Start the API service (the container entry point) |
 | `catalog-setup` | Store the Discogs application credentials |
-| `catalog-admin-setup` | Create, list, or update administrator accounts |
+| `catalog-admin-setup` | Create, promote, demote or list operators, and reset any account's password (`--reset-password` keeps the role) |
 | `catalog-media-backfill` | Backfill `media` on synced collections and wantlists |
 | `catalog-identity-projection` | Project `gm_id` onto Neo4j nodes |
 | `catalog-identity-reattach` | Re-attach load-order-split catalog items |
@@ -133,8 +133,10 @@ container to test the rarity zero-master sentinels.
 `just integration-valkey` is a separate opt-in check. It starts the production-pinned Valkey
 with a tiny `maxmemory` under `noeviction`, plus PostgreSQL, both as throwaway loopback
 containers. It fills Valkey and then exercises every write-rejection path against them: the
-503 mapping, the password-change rollback, the snapshot quota and the sync lock. It skips
-cleanly without Docker. See
+503 mapping, the password-change rollback, the snapshot quota and the sync lock. It also proves,
+with two sessions and an app token, that a reset from `catalog-admin-setup`, a password change,
+erasure and deactivation each end every session of the account (`tests/test_session_end_real.py`).
+It skips cleanly without Docker. See
 [docs/valkey-noeviction-verification.md](docs/valkey-noeviction-verification.md).
 
 Pull requests, pushes to `main`, the weekly schedule, and Dependabot pull requests all use

@@ -136,7 +136,11 @@ def test_login_with_valkey_up_still_issues_a_token_that_auth_me_accepts(test_cli
 
 
 def test_login_refuses_a_token_revoked_while_signing_in(test_client: TestClient, mock_cur: AsyncMock, mock_valkey: AsyncMock) -> None:
-    """A password change committed during sign-in revokes the new token; sign-in says so instead of returning it."""
+    """A password change committed during sign-in revokes the new token; sign-in says so instead of returning it.
+
+    The answer asks for a fresh sign-in rather than claiming the password was wrong: the password sent may
+    be the new one (gm-catalog-api-l620). The retry gets a token for the new password and a 401 for the old.
+    """
     mock_cur.fetchone = AsyncMock(return_value=make_sample_user_row(hashed_password=_hash_password("right-password-1")))
 
     async def get(key: str) -> str | None:
@@ -144,7 +148,9 @@ def test_login_refuses_a_token_revoked_while_signing_in(test_client: TestClient,
 
     mock_valkey.get = AsyncMock(side_effect=get)
     response = _login(test_client, "right-password-1")
-    assert response.status_code == 401
+    assert response.status_code == 503
+    assert response.headers["retry-after"] == "1"
+    assert response.json() == {"detail": auth_router._SIGN_IN_RACED_DETAIL}
     assert "access_token" not in response.json()
 
 

@@ -737,3 +737,100 @@ class TestUnifiedAuthDefenseInDepth:
         with pytest.raises(HTTPException) as exc:
             await dependency(creds)
         assert exc.value.status_code == 401
+
+
+class TestAnAccountThatIsNoLongerActiveHoldsNoSession:
+    """Erasure and deactivation set ``is_active = false``; every access token of the account stops at once (gm-catalog-api-l620).
+
+    Before, ``require_user`` checked signature and Valkey only, so a second session of an erased account kept
+    reading, exporting and writing. The same proof against real PostgreSQL and Valkey is in
+    ``tests/test_session_end_real.py``.
+    """
+
+    ACCOUNT = "00000000-0000-4000-8000-0000000000c1"
+
+    @staticmethod
+    def _pool(row: dict[str, object] | None) -> tuple[MagicMock, AsyncMock]:
+        cur = AsyncMock()
+        cur.__aenter__.return_value = cur
+        cur.__aexit__.return_value = False
+        cur.fetchone.return_value = row
+        conn = MagicMock()
+        conn.__aenter__ = AsyncMock(return_value=conn)
+        conn.__aexit__ = AsyncMock(return_value=False)
+        conn.cursor.return_value = cur
+        pool = MagicMock()
+        pool.connection.return_value = conn
+        return pool, cur
+
+    def _token(self, sub: str | None = None, **claims: object) -> str:
+        import base64
+        import hashlib
+        import hmac
+        import json
+
+        def b64url(data: bytes) -> str:
+            return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+        payload = {"sub": sub or self.ACCOUNT, "exp": 9_999_999_999, **claims}
+        header = b64url(json.dumps({"alg": "HS256", "typ": "JWT"}).encode())
+        body = b64url(json.dumps(payload).encode())
+        sig = b64url(hmac.new(TEST_SECRET.encode(), f"{header}.{body}".encode("ascii"), hashlib.sha256).digest())
+        return f"{header}.{body}.{sig}"
+
+    @pytest.mark.asyncio
+    async def test_an_active_account_passes_after_one_read_of_its_row(self) -> None:
+        pool, cur = self._pool({"is_active": True})
+        configure(TEST_SECRET, pool=pool)
+
+        payload = await require_user(_make_credentials(self._token()))
+
+        assert payload["sub"] == self.ACCOUNT
+        cur.execute.assert_awaited_once()
+        assert cur.execute.await_args.args[1] == (self.ACCOUNT,)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("row", [{"is_active": False}, None], ids=["deactivated-or-erased", "no-such-account"])
+    async def test_an_inactive_or_missing_account_is_refused_everywhere(self, row: dict[str, object] | None) -> None:
+        from fastapi import HTTPException
+
+        from api.dependencies import require_user_or_app_token, validate_token
+
+        pool, _ = self._pool(row)
+        configure(TEST_SECRET, pool=pool)
+        token = self._token()
+
+        with pytest.raises(HTTPException) as required:
+            await require_user(_make_credentials(token))
+        with pytest.raises(HTTPException) as unified:
+            await require_user_or_app_token(["collection:read"])(_make_credentials(token))
+        with pytest.raises(HTTPException) as direct:
+            await validate_token(token, TEST_SECRET)
+
+        assert {required.value.status_code, unified.value.status_code, direct.value.status_code} == {401}
+        assert required.value.detail == "Account is not active"
+        assert await get_optional_user(_make_credentials(token)) is None, "an optional route treats it as anonymous"
+
+    @pytest.mark.asyncio
+    async def test_a_subject_that_is_not_an_account_id_is_refused_without_a_query(self) -> None:
+        from fastapi import HTTPException
+
+        pool, cur = self._pool({"is_active": True})
+        configure(TEST_SECRET, pool=pool)
+
+        with pytest.raises(HTTPException) as info:
+            await require_user(_make_credentials(self._token(sub="not-a-uuid")))
+
+        assert info.value.status_code == 401
+        cur.execute.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_admin_tokens_keep_their_own_check(self) -> None:
+        """``require_admin`` reads ``is_active`` and ``is_admin`` itself; the access-token read is not repeated."""
+        pool, cur = self._pool({"is_admin": True, "is_active": True})
+        configure(TEST_SECRET, pool=pool)
+
+        await require_admin(_make_credentials(self._token(type="admin")))
+
+        assert cur.execute.await_count == 1
+        assert "is_admin" in cur.execute.await_args.args[0]

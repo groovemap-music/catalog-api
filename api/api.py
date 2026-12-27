@@ -78,7 +78,7 @@ import api.routers.user as _user_router
 import api.syncer as _syncer
 from api import __version__
 from api.admin_auth import longest_token_lifetime_seconds
-from api.auth import b64url_encode, decrypt_oauth_token, encrypt_oauth_token, get_oauth_encryption_key
+from api.auth import b64url_encode, credential_timestamp, decrypt_oauth_token, encrypt_oauth_token, get_oauth_encryption_key
 from api.config import ApiConfig
 from api.dependency_errors import install_dependency_unavailable_handler
 from api.dependency_health import STARTING, DependencyHealth, build_dependency_health, http_status_for, overall_status
@@ -212,7 +212,7 @@ class _ApiHealthHandler(HealthHandler):
         self.wfile.write(json.dumps(health_data).encode())
 
 
-def _create_access_token(user_id: str, email: str, issued_at: int | None = None) -> tuple[str, int]:
+def _create_access_token(user_id: str, email: str, issued_at: float | None = None) -> tuple[str, int]:
     """Create a HS256 JWT access token. Returns (token, expires_in_seconds).
 
     ``issued_at`` lets a caller stamp the token with the moment the credential it
@@ -230,7 +230,7 @@ def _create_access_token(user_id: str, email: str, issued_at: int | None = None)
         "sub": user_id,
         "email": email,
         "exp": int(expire.timestamp()),
-        "iat": issued_at if issued_at is not None else int(datetime.now(UTC).timestamp()),
+        "iat": issued_at if issued_at is not None else credential_timestamp(),
         "jti": secrets.token_hex(16),
     }
 

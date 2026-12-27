@@ -95,7 +95,7 @@ def test_the_token_spends_its_owners_allowance_shared_with_their_login(
     nlq_router._budget = DailyQueryBudget(10, per_user_limit=2)
     _install(monkeypatch, _row(["nlq:query"]))
     owner_jwt = {"Authorization": f"Bearer {make_test_jwt()}"}
-    other = {"Authorization": f"Bearer {make_test_jwt(user_id='someone-else')}"}
+    other = {"Authorization": f"Bearer {make_test_jwt(user_id='00000000-0000-4000-8000-0000000000e1')}"}
 
     via_token = test_client.post("/api/nlq/query", json=QUERY, headers=HEADERS)
     via_jwt = test_client.post("/api/nlq/query", json=QUERY, headers=owner_jwt)

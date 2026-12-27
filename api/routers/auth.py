@@ -17,15 +17,20 @@ from api import login_throttle
 from api.admin_auth import longest_token_lifetime_seconds
 from api.auth import (
     _DUMMY_HASH,
+    REVOKE_APP_TOKENS_SQL,
+    SET_PASSWORD_SQL,
     _hash_password,
     _verify_password,
     create_challenge_token,
+    credential_timestamp,
     decrypt_totp_secret,
     encrypt_totp_secret,
     generate_recovery_codes,
     generate_totp_secret,
     get_totp_encryption_key,
     hash_recovery_code,
+    password_changed_key,
+    password_changed_marker_value,
     rehash_if_outdated,
 )
 from api.config import ApiConfig
@@ -165,20 +170,37 @@ async def register(request: Request, body: RegisterRequest) -> JSONResponse:  # 
     )
 
 
-async def _issue_access_token(user_id: str, email: str, issued_at: int | None) -> tuple[str, int]:
+_SIGN_IN_RACED_DETAIL = "The account's password or status changed while you were signing in; please sign in again"
+
+
+async def _issue_access_token(user_id: str, email: str, issued_at: float | None) -> tuple[str, int]:
     """Mint an access token and prove it will be accepted before handing it out.
 
     Every request checks a token's revocation state in Valkey (``validate_token``), and refuses when it
     cannot. With Valkey unreachable, sign-in used to answer 200 with a token that every later request
     rejected (gm-catalog-api-j33m). The new token now goes through the same check first: if Valkey cannot
-    answer, sign-in is a 503 and no token leaves; a token revoked in the meantime (a password change
-    committed during sign-in) is the 401 any request would get.
+    answer, sign-in is a 503 and no token leaves.
+
+    A token refused here was revoked while this sign-in ran: a password change (or a deactivation)
+    committed between the moment the password was read and now. The password the caller sent may well
+    be the new one, so "invalidated by password change" would tell them their new password does not
+    work (gm-catalog-api-l620). They are told to sign in again instead: a 503 with ``Retry-After: 1``, after
+    which the old password gets the ordinary 401 and the new one a token.
     """
     if _config is None:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Service not ready")
     access_token, expires_in = _create_access_token_fn(user_id, email, issued_at=issued_at)
     try:
         await validate_token(access_token, _config.jwt_secret_key, _valkey)
+    except HTTPException as exc:
+        if exc.status_code != status.HTTP_401_UNAUTHORIZED:
+            raise
+        logger.info("🔄 Sign-in raced a credential change; asking the client to sign in again", user_id=user_id)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=_SIGN_IN_RACED_DETAIL,
+            headers={"Retry-After": "1"},
+        ) from exc
     except VALKEY_UNAVAILABLE_ERRORS as exc:
         raise valkey_write_unavailable(
             exc,
@@ -206,7 +228,7 @@ async def login(request: Request, body: LoginRequest) -> JSONResponse:  # noqa: 
     # (PBKDF2, 100k iterations); a password change committing inside that window
     # must invalidate this login, which the `iat <= password_changed` predicate
     # can only see if `iat` predates the marker.
-    credential_issued_at = int(datetime.now(UTC).timestamp())
+    credential_issued_at = credential_timestamp()
 
     # Per-account backoff, before any database or hashing work. Keyed on the submitted email, so an unknown
     # account is answered exactly like a real one.
@@ -402,14 +424,17 @@ _CREDENTIAL_CHANGE_UNAVAILABLE_DETAIL = (
 
 
 async def _write_password_changed_marker(user_id: str) -> None:
-    """Stamp ``password_changed:{user_id}`` with the current second.
+    """Stamp ``password_changed:{user_id}`` with the current time, to the microsecond.
 
     Every JWT with ``iat <= marker`` is rejected by ``token_revocation_reason``.
     """
     if _valkey is None or _config is None:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Service not ready")
-    now_ts = int(datetime.now(UTC).timestamp())
-    await _valkey.setex(valkey_key(f"password_changed:{user_id}"), longest_token_lifetime_seconds(_config.jwt_expire_minutes), str(now_ts))
+    await _valkey.setex(
+        password_changed_key(user_id),
+        longest_token_lifetime_seconds(_config.jwt_expire_minutes),
+        password_changed_marker_value(credential_timestamp()),
+    )
 
 
 async def _commit_password_change(user_id: str, hashed_password: str, *, operation: str, reset_token_key: str | None = None) -> None:
@@ -442,20 +467,12 @@ async def _commit_password_change(user_id: str, hashed_password: str, *, operati
     async with _pool.connection() as conn:
         await conn.set_autocommit(False)
         async with conn.transaction(), conn.cursor(row_factory=dict_row) as cur:
-            await execute_sql(
-                cur,
-                "UPDATE users SET hashed_password = %s, password_changed_at = NOW(), updated_at = NOW() WHERE id = %s::uuid",
-                (hashed_password, user_id),
-            )
+            await execute_sql(cur, SET_PASSWORD_SQL, (hashed_password, user_id))
             # Bulk-revoke third-party app tokens too. password_changed:{user_id} only
             # gates JWT validation and TTLs out after the longest token lifetime, so it can
             # never durably revoke app tokens (which carry no expiry by design) —
             # revoking the rows themselves is the only correct fix.
-            await execute_sql(
-                cur,
-                "UPDATE app_tokens SET revoked_at = NOW() WHERE user_id = %s::uuid AND revoked_at IS NULL",
-                (user_id,),
-            )
+            await execute_sql(cur, REVOKE_APP_TOKENS_SQL, (user_id,))
             with valkey_write_guard(
                 operation=operation,
                 detail=_CREDENTIAL_CHANGE_UNAVAILABLE_DETAIL,

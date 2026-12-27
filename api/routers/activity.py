@@ -11,7 +11,6 @@ degraded behavioural record never costs a caller their response.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import secrets
 from datetime import UTC, datetime
@@ -29,15 +28,24 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 import api.activity as activity
+from api.admin_auth import longest_token_lifetime_seconds
 from api.audit_log import record_audit_entry
-from api.auth import _hash_password, _verify_password, decrypt_totp_secret, get_totp_encryption_key
+from api.auth import (
+    _hash_password,
+    _verify_password,
+    credential_timestamp,
+    decrypt_totp_secret,
+    get_totp_encryption_key,
+    password_changed_key,
+    password_changed_marker_value,
+)
 from api.cache import RecommendCache
 from api.dependencies import UnifiedAuth, require_admin, require_user, require_user_or_app_token
 from api.models import ActivityOutcomeRequest, ConsentUpdateRequest, ErasureRequest
 from api.snapshot_store import SnapshotStore
 from api.totp_replay import accept_totp_code
 from api.totp_replay import step_key as totp_step_key
-from api.valkey_keys import REVOKED_FALLBACK_TTL_SECONDS, valkey_key, valkey_pattern, with_legacy_keys, with_legacy_patterns
+from api.valkey_keys import valkey_key, valkey_pattern, with_legacy_keys, with_legacy_patterns
 from api.valkey_routing import strict_valkey
 
 
@@ -671,21 +679,33 @@ async def _erase_valkey(user_id: str) -> str | None:
     return None
 
 
-async def _revoke_caller_token(current_user: dict[str, Any]) -> None:
-    """Blacklist the caller's own token, the way logout does.
+async def _end_every_session(user_id: str) -> None:
+    """Stamp the ``password_changed`` marker, so every JWT the account was ever issued stops working.
 
-    The account is inactive after the soft-erase, so the token is already worthless at
-    every site that re-reads the user; revoking it closes the window before that read.
+    It used to blacklist the caller's own token only, on the belief that every other site re-reads
+    the account. They did not: another session of the erased account kept answering 200 and wrote
+    new events, consent and app tokens (gm-catalog-api-l620). Every access token is now refused once the
+    account is inactive (``api.dependencies._require_active_account``), which this transaction has
+    already committed; the marker is the same revocation a password change writes, so the account's
+    admin tokens and any 2FA challenge in flight are refused by Valkey alone too.
+
+    Best effort, logged: the soft-erase has committed, and the inactive account is what refuses access.
     """
     valkey = _valkey if _valkey is not None else activity.valkey_client()
-    jti = current_user.get("jti")
-    if valkey is None or not jti:
+    if valkey is None:
         return
-    expires_at = current_user.get("exp")
-    now = int(datetime.now(UTC).timestamp())
-    ttl = max(expires_at - now, 60) if expires_at else REVOKED_FALLBACK_TTL_SECONDS
-    with contextlib.suppress(Exception):
-        await valkey.setex(valkey_key(f"revoked:jti:{jti}"), ttl, "1")
+    jwt_expire_minutes = _config.jwt_expire_minutes if _config is not None else 30
+    try:
+        await valkey.setex(
+            password_changed_key(user_id),
+            longest_token_lifetime_seconds(jwt_expire_minutes),
+            password_changed_marker_value(credential_timestamp()),
+        )
+    except Exception as exc:
+        logger.warning(
+            "⚠️ Erasure: session-revocation marker not written; the inactive account still refuses every token",
+            error_type=type(exc).__name__,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -863,8 +883,9 @@ async def request_erasure(
     The procedure runs in the order ADR 0010 sets out, each step logged with its counts:
     one PostgreSQL transaction under the immutability bypass covering the activity rows,
     the subject link, the erasure record, every user-owned table, and the soft-erase of
-    the users row; then the Neo4j subgraph; then the per-user Valkey keys; then the
-    caller's own token.
+    the users row; then every session of the account (the soft-erase makes it inactive, which
+    every access token is checked against, and the session-revocation marker is stamped); then
+    the Neo4j subgraph; then the per-user Valkey keys.
 
     `account.erasure_requested` is emitted *before* the procedure runs, and the procedure
     then deletes it along with every other event for the subject. That is expected and
@@ -882,8 +903,8 @@ async def request_erasure(
     `incomplete` rather than hidden, because the relational half has already committed. Such
     an erasure is not complete: its `activity.erasures` row keeps `completed_at` NULL and
     records what is owed in `notes`, and :func:`run_erasure_retry_loop` (or an operator,
-    through `POST /api/admin/erasures/retry`) finishes it. The caller cannot ask again — their
-    token is revoked below and the soft-erase has removed their login — so it must not have to.
+    through `POST /api/admin/erasures/retry`) finishes it. The caller cannot ask again — every
+    session of the account has ended and the soft-erase has removed their login — so it must not have to.
     """
     user_id = _caller_id(current_user)
     await _verify_erasure_credentials(user_id, body)
@@ -902,13 +923,14 @@ async def request_erasure(
     )
 
     erasure_id, events_deleted, impressions_deleted = await _erase_postgres(user_id, subject_id, requested_at)
+    # The account is inactive from this commit on, so no session of it passes authentication again.
+    await _end_every_session(user_id)
     # The pseudonym this process cached now names rows that no longer exist.
     activity.forget_subject(user_id)
 
     failures = await _run_cross_store_steps(user_id, _CROSS_STORE_STEPS)
     await _record_first_attempt(erasure_id, user_id, failures)
     incomplete = list(failures.values())
-    await _revoke_caller_token(current_user)
 
     if incomplete:
         logger.warning("⚠️ Erasure incomplete; the owed steps will be retried", erasure_id=erasure_id, pending=list(failures))

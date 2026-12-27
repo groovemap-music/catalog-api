@@ -82,16 +82,59 @@ async def token_revocation_reason(payload: Mapping[str, Any], valkey: Any) -> st
 
     user_id = payload.get("sub")
     if user_id:
-        pw_changed = await get_deny_with_legacy(valkey, valkey_key(f"password_changed:{user_id}"))
-        if pw_changed:
-            issued_at = payload.get("iat", 0)
-            # Inclusive: a token issued in the same second as the password change
-            # MUST be invalidated. api.dependencies.validate_token is the single
-            # policy boundary that applies this helper to every JWT consumer.
-            if issued_at <= int(pw_changed):
-                return REASON_CREDENTIALS_CHANGED
+        pw_changed = await get_deny_with_legacy(valkey, password_changed_key(str(user_id)))
+        if pw_changed and _issued_at(payload) <= _marker_time(pw_changed):
+            # Inclusive: a token stamped at the very instant of the change MUST be invalidated.
+            # Both sides carry microseconds (credential_timestamp), so "the same instant" is a
+            # microsecond, not the whole second it used to be (a sign-in right after a change
+            # was refused until the clock ticked over). api.dependencies.validate_token is the
+            # single policy boundary that applies this helper to every JWT consumer.
+            return REASON_CREDENTIALS_CHANGED
 
     return None
+
+
+def credential_timestamp() -> float:
+    """Now, in seconds since the epoch, to the microsecond: the clock for ``iat`` and the revocation marker.
+
+    Both sides of the ``iat <= password_changed`` comparison use this clock. Whole seconds made every
+    sign-in in the same second as a password change look older than the change, so the new password
+    answered 401 until the next second (gm-catalog-api-l620). A float is a valid JWT NumericDate (RFC 7519 2).
+    """
+    return round(time.time(), 6)
+
+
+def password_changed_key(user_id: str) -> str:
+    """The Valkey key whose value ends every session of ``user_id`` issued at or before it."""
+    return valkey_key(f"password_changed:{user_id}")
+
+
+def password_changed_marker_value(at: float) -> str:
+    """The marker's stored form: seconds with six decimals (older processes wrote whole seconds)."""
+    return f"{at:.6f}"
+
+
+def _issued_at(payload: Mapping[str, Any]) -> float:
+    """The token's ``iat`` as seconds; a missing or malformed one counts as the oldest possible token."""
+    try:
+        return float(payload.get("iat", 0))
+    except TypeError, ValueError:
+        return 0.0
+
+
+def _marker_time(value: Any) -> float:
+    """A stored marker as seconds; an unreadable one counts as "now" so it revokes rather than grants."""
+    try:
+        return float(value)
+    except TypeError, ValueError:
+        return float("inf")
+
+
+# One password write, wherever it comes from (change, reset, the operator CLI): the new hash and its
+# timestamp, then every app token of the account. The ``password_changed`` marker ends the JWT sessions;
+# app tokens carry no expiry, so only revoking the rows themselves ends those.
+SET_PASSWORD_SQL = "UPDATE users SET hashed_password = %s, password_changed_at = NOW(), updated_at = NOW() WHERE id = %s::uuid"  # noqa: S105 - SQL, not a secret
+REVOKE_APP_TOKENS_SQL = "UPDATE app_tokens SET revoked_at = NOW() WHERE user_id = %s::uuid AND revoked_at IS NULL"
 
 
 # OWASP Password Storage Cheat Sheet: PBKDF2-HMAC-SHA256 needs at least 600,000 iterations.
@@ -280,7 +323,7 @@ def create_challenge_token(
     user_id: str,
     email: str,
     secret_key: str,
-    issued_at: int | None = None,
+    issued_at: float | None = None,
     *,
     jti: str | None = None,
 ) -> str:
@@ -300,7 +343,7 @@ def create_challenge_token(
         "email": email,
         "type": "2fa_challenge",
         "exp": int(expire.timestamp()),
-        "iat": issued_at if issued_at is not None else int(datetime.now(UTC).timestamp()),
+        "iat": issued_at if issued_at is not None else credential_timestamp(),
         "jti": jti if jti is not None else secrets.token_hex(16),
     }
     header = b64url_encode(json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode())

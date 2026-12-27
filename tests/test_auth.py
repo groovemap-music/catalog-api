@@ -2,6 +2,10 @@
 
 import base64
 import os
+from typing import Any
+from unittest.mock import AsyncMock
+
+import pytest
 
 
 class TestB64UrlEncode:
@@ -271,3 +275,53 @@ class TestTotpUtilities:
         assert payload["type"] == "2fa_challenge"
         assert "jti" in payload
         assert "exp" in payload
+
+
+class TestSignInRightAfterAPasswordChange:
+    """``iat`` and the ``password_changed`` marker carry microseconds (gm-catalog-api-l620).
+
+    With whole seconds, a sign-in in the same second as a change had ``iat == marker`` and the inclusive
+    comparison refused it: the new password answered 401 until the clock ticked over.
+    """
+
+    USER = "00000000-0000-4000-8000-0000000000d1"
+
+    @staticmethod
+    def _valkey(marker: str | None) -> Any:
+        valkey = AsyncMock()
+        valkey.get = AsyncMock(side_effect=lambda key: marker if "password_changed:" in key else None)
+        return valkey
+
+    @pytest.mark.asyncio
+    async def test_a_token_stamped_a_moment_after_the_change_in_the_same_second_is_valid(self) -> None:
+        from api.auth import credential_timestamp, password_changed_marker_value, token_revocation_reason
+
+        changed = credential_timestamp()
+        marker = password_changed_marker_value(changed)
+        signed_in = changed + 0.000_5
+
+        assert await token_revocation_reason({"sub": self.USER, "iat": signed_in}, self._valkey(marker)) is None
+        assert await token_revocation_reason({"sub": self.USER, "iat": changed}, self._valkey(marker)) == "password_changed"
+        assert await token_revocation_reason({"sub": self.USER, "iat": changed - 0.000_5}, self._valkey(marker)) == "password_changed"
+
+    @pytest.mark.asyncio
+    async def test_tokens_and_markers_written_in_whole_seconds_still_compare(self) -> None:
+        """Markers and tokens from before the change keep working: a whole-second marker still revokes its second."""
+        from api.auth import token_revocation_reason
+
+        assert await token_revocation_reason({"sub": self.USER, "iat": 2_000}, self._valkey("2000")) == "password_changed"
+        assert await token_revocation_reason({"sub": self.USER, "iat": 2_000.25}, self._valkey("2000")) is None
+        assert await token_revocation_reason({"sub": self.USER, "iat": 2_001}, self._valkey("2000.500000")) is None
+
+    @pytest.mark.asyncio
+    async def test_an_unreadable_marker_or_iat_revokes_rather_than_grants(self) -> None:
+        from api.auth import token_revocation_reason
+
+        assert await token_revocation_reason({"sub": self.USER, "iat": 9_999_999_999}, self._valkey("garbage")) == "password_changed"
+        assert await token_revocation_reason({"sub": self.USER, "iat": "soon"}, self._valkey("2000")) == "password_changed"
+
+    def test_new_tokens_carry_sub_second_iat(self) -> None:
+        from api.auth import credential_timestamp
+
+        stamps = {credential_timestamp() for _ in range(50)}
+        assert any(stamp != int(stamp) for stamp in stamps)

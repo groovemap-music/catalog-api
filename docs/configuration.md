@@ -256,8 +256,11 @@ should accept public sign-ups.
 
 Without `RESEND_API_KEY`, password-reset email is disabled: the API logs a startup warning
 (`password_reset_email_unconfigured`), and `POST /api/auth/reset-request` answers `503` for every
-email address instead of claiming a link was sent. Reset an administrator's password with
-`catalog-admin-setup` (see the admin guide).
+email address instead of claiming a link was sent. The operator resets any account's password,
+an ordinary user's or an operator's, with `catalog-admin-setup --reset-password <email>`. It keeps
+the account's role, signs out every session and revokes every app token of the account, and needs
+the API's `POSTGRES_*` and `VALKEY_*` settings (see the admin guide). Do not use `--email` for a
+reset: it grants operator rights.
 
 
 The internal Analytics secret and RabbitMQ credentials support their corresponding `_FILE`

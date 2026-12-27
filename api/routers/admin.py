@@ -19,7 +19,7 @@ from pydantic import AwareDatetime
 from api import login_throttle
 from api.admin_auth import create_admin_token, verify_admin_password
 from api.audit_log import record_audit_entry
-from api.auth import _DUMMY_HASH, _verify_password, rehash_if_outdated
+from api.auth import _DUMMY_HASH, _verify_password, credential_timestamp, rehash_if_outdated
 from api.catalog_contract import (
     DATA_TYPES,
     MUSICBRAINZ_DATA_TYPES,
@@ -111,6 +111,8 @@ async def admin_login(request: Request, body: AdminLoginRequest) -> JSONResponse
     if _pool is None or _config is None:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Service not ready")
 
+    # Stamped before the password is read, so a password change committing during the check revokes this token.
+    credential_issued_at = credential_timestamp()
     await login_throttle.reserve_attempt(_valkey, body.email)
 
     async with _pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
@@ -162,7 +164,7 @@ async def admin_login(request: Request, body: AdminLoginRequest) -> JSONResponse
             check.raise_for_failure()
         await reset_totp_failures(_pool, admin_id)
 
-    access_token, expires_in = create_admin_token(str(admin["id"]), admin["email"], _config.jwt_secret_key)
+    access_token, expires_in = create_admin_token(str(admin["id"]), admin["email"], _config.jwt_secret_key, issued_at=credential_issued_at)
     logger.info("✅ Admin logged in", user_id=str(admin["id"]))
     await record_audit_entry(pool=_pool, admin_id=str(admin["id"]), action="admin.login", target=body.email, details={"success": True})
 

@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import time
 from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -197,29 +198,39 @@ class TestErasureProcedure:
             f"totp:last_step:{TEST_USER_ID}",
         }
 
-    def test_the_callers_token_is_revoked_last(self, test_client: TestClient, auth_headers: dict[str, str], mock_valkey: AsyncMock) -> None:
+    def test_every_session_of_the_account_ends_not_only_the_callers(
+        self, test_client: TestClient, auth_headers: dict[str, str], mock_valkey: AsyncMock
+    ) -> None:
+        """The session-revocation marker a password change writes, not a blacklist of the caller's jti (gm-catalog-api-l620)."""
+        before = time.time()
         test_client.post("/api/user/erasure", json={"password": PASSWORD}, headers=auth_headers)
 
-        # The conftest token carries no jti, so nothing is blacklisted; a token that
-        # carries one is revoked the way logout does.
-        assert mock_valkey.setex.await_count == 0
+        [marker] = [c for c in mock_valkey.setex.await_args_list if c.args[0] == f"password_changed:{TEST_USER_ID}"]
+        _key, ttl, value = marker.args
+        assert ttl >= 30 * 60, "the marker outlives every token the account holds"
+        assert float(value) >= before
+        assert not [c for c in mock_valkey.setex.await_args_list if str(c.args[0]).startswith("revoked:jti:")]
 
-    def test_a_token_with_a_jti_is_blacklisted(self, test_client: TestClient, mock_valkey: AsyncMock) -> None:
-        import base64
-        import hmac
+    def test_sessions_end_right_after_the_relational_commit_before_the_other_stores(
+        self, test_client: TestClient, auth_headers: dict[str, str], mock_valkey: AsyncMock, mock_neo4j_session: MagicMock
+    ) -> None:
+        order: list[str] = []
+        mock_valkey.setex.side_effect = lambda *_a, **_k: order.append("marker")
+        mock_neo4j_session.run.side_effect = lambda *_a, **_k: order.append("neo4j")
 
-        from tests.conftest import TEST_JWT_SECRET
+        test_client.post("/api/user/erasure", json={"password": PASSWORD}, headers=auth_headers)
 
-        def b64url(data: bytes) -> str:
-            return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+        assert order[:2] == ["marker", "neo4j"]
 
-        header = b64url(json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode())
-        body = b64url(json.dumps({"sub": TEST_USER_ID, "exp": 9_999_999_999, "jti": "abc"}, separators=(",", ":")).encode())
-        signature = b64url(hmac.new(TEST_JWT_SECRET.encode(), f"{header}.{body}".encode("ascii"), hashlib.sha256).digest())
+    def test_a_marker_valkey_rejects_still_answers_the_committed_erasure(
+        self, test_client: TestClient, auth_headers: dict[str, str], mock_valkey: AsyncMock
+    ) -> None:
+        """The inactive account is what refuses access; the marker is the second lock, so its failure is logged."""
+        mock_valkey.setex.side_effect = RuntimeError("valkey down")
 
-        test_client.post("/api/user/erasure", json={"password": PASSWORD}, headers={"Authorization": f"Bearer {header}.{body}.{signature}"})
+        response = test_client.post("/api/user/erasure", json={"password": PASSWORD}, headers=auth_headers)
 
-        assert mock_valkey.setex.await_args.args[0] == "revoked:jti:abc"
+        assert response.status_code == 202
 
     def test_the_cached_pseudonym_is_dropped_so_no_later_write_names_deleted_rows(
         self, test_client: TestClient, auth_headers: dict[str, str]
