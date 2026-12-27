@@ -170,6 +170,63 @@ class UnifiedAuth:
     scopes: list[str]  # empty for JWT (no scope vocabulary on first-party auth)
 
 
+def is_app_token(credential: str) -> bool:
+    """Whether a Bearer credential is an app token (the ``dscg_`` prefix), rather than a JWT."""
+    return credential.startswith(_APP_TOKEN_PREFIX)
+
+
+async def authenticate_app_token(
+    raw_token: str,
+    required_scopes: list[str],
+    *,
+    missing_scope_status: int = status.HTTP_403_FORBIDDEN,
+) -> UnifiedAuth:
+    """Resolve an app token to its owner, or raise ``HTTPException``.
+
+    An unknown, revoked or deactivated-owner token is always 401. A token that lacks a required scope is
+    ``missing_scope_status`` (403 by default; the NLQ route answers 401, which the mcp-server contract pins).
+    """
+    token_hash = hash_token(raw_token)
+    row = await _lookup_active_token(token_hash)
+    if row is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or revoked app token",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    # Defense in depth: mirrors require_app_token's check against the
+    # row's own persisted token_hash, so the two app-token entry
+    # points stay in lockstep instead of silently diverging.
+    if not hmac.compare_digest(row["token_hash"], token_hash):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid app token",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    granted = list(row.get("scope") or [])
+    missing = [s for s in required_scopes if s not in granted]
+    if missing:
+        raise HTTPException(
+            status_code=missing_scope_status,
+            detail=f"App token missing required scope(s): {', '.join(missing)}",
+            headers={"WWW-Authenticate": "Bearer"} if missing_scope_status == status.HTTP_401_UNAUTHORIZED else None,
+        )
+    # Fire-and-forget last_used_at bookkeeping — mirrors require_app_token
+    # so tokens authenticated through the unified path are also audited.
+    # A slow PG round trip never blocks the request; the reference is held
+    # in _background_tasks so the loop does not GC the coroutine mid-flight.
+    task = asyncio.create_task(_touch_last_used_at(str(row["id"])))
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+
+    return UnifiedAuth(
+        user_id=str(row["user_id"]),
+        via="app_token",
+        token_id=str(row["id"]),
+        scopes=granted,
+    )
+
+
 def require_user_or_app_token(scopes: list[str]) -> Any:
     """Dependency factory that accepts EITHER a first-party JWT OR an app token.
 
@@ -195,44 +252,7 @@ def require_user_or_app_token(scopes: list[str]) -> Any:
         # so the JWT path's 503/401 ordering and revocation checks are preserved
         # byte-for-byte for existing clients.
         if credentials is not None and credentials.credentials.startswith(_APP_TOKEN_PREFIX):
-            token_hash = hash_token(credentials.credentials)
-            row = await _lookup_active_token(token_hash)
-            if row is None:
-                raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED,
-                    detail="Invalid or revoked app token",
-                    headers={"WWW-Authenticate": "Bearer"},
-                )
-            # Defense in depth: mirrors require_app_token's check against the
-            # row's own persisted token_hash, so the two app-token entry
-            # points stay in lockstep instead of silently diverging.
-            if not hmac.compare_digest(row["token_hash"], token_hash):
-                raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED,
-                    detail="Invalid app token",
-                    headers={"WWW-Authenticate": "Bearer"},
-                )
-            granted = list(row.get("scope") or [])
-            missing = [s for s in required_scopes if s not in granted]
-            if missing:
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail=f"App token missing required scope(s): {', '.join(missing)}",
-                )
-            # Fire-and-forget last_used_at bookkeeping — mirrors require_app_token
-            # so tokens authenticated through the unified path are also audited.
-            # A slow PG round trip never blocks the request; the reference is held
-            # in _background_tasks so the loop does not GC the coroutine mid-flight.
-            task = asyncio.create_task(_touch_last_used_at(str(row["id"])))
-            _background_tasks.add(task)
-            task.add_done_callback(_background_tasks.discard)
-
-            return UnifiedAuth(
-                user_id=str(row["user_id"]),
-                via="app_token",
-                token_id=str(row["id"]),
-                scopes=granted,
-            )
+            return await authenticate_app_token(credentials.credentials, required_scopes)
 
         # ─── JWT path ───────────────────────────────────────────────────────
         # Delegated entirely to require_user so behavior is identical to before:

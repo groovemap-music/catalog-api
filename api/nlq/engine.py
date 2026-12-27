@@ -96,6 +96,9 @@ class NLQContext:
     """Context passed to the NLQ engine for each query."""
 
     user_id: str | None = None
+    # False for a delegated `nlq:query` app token without `collection:read`: the question is
+    # accounted to ``user_id`` but may not read that user's own collection.
+    personal_tools: bool = True
     current_entity_id: str | None = None
     current_entity_type: str | None = None
 
@@ -144,13 +147,14 @@ class NLQEngine:
         Returns:
             An ``NLQResult`` with the summary, extracted entities, and tools used.
         """
+        tool_user_id = context.user_id if context.personal_tools else None
         system_prompt = _SYSTEM_PROMPT
-        if context.user_id is not None:
+        if tool_user_id is not None:
             system_prompt += _AUTH_ADDENDUM
 
         tools = get_public_tool_schemas()
         tools.extend(get_action_tool_schemas())
-        if context.user_id is not None:
+        if tool_user_id is not None:
             tools.extend(get_authenticated_tool_schemas())
 
         # Resolve references like "this artist"/"tell me more about them" to the
@@ -216,7 +220,7 @@ class NLQEngine:
                     result = await self._tool_runner.execute(
                         block.name,
                         block.input,
-                        context.user_id,
+                        tool_user_id,
                         action_recorder=actions,
                     )
                     tools_used.append(block.name)
