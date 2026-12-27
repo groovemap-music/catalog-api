@@ -53,6 +53,19 @@ ALL_TYPES: list[str] = ["artist", "label", "master", "release"]
 # frequency for high-cardinality terms like "Rock" that take ~9s to compute)
 _SEARCH_CACHE_TTL = 3600
 
+# The deepest page a caller may ask for. Each table query reads (limit + offset) * 2 rows, so an unbounded offset let
+# one request read arbitrarily far past the last hit.
+MAX_SEARCH_OFFSET = 1000
+
+
+def _page_cost(total: int, limit: int, offset: int) -> int:
+    """What a cached search page weighs in the key budget: the hits behind the query, less for each page deeper.
+
+    The first page weighs the full ``total``; page ``n`` (0-based) weighs ``total // (n + 1)``, so deep pages of one
+    query cannot outbid the first pages of other queries.
+    """
+    return total // (offset // limit + 1)
+
 
 # Maps entity type → (table, name_field, has_year, has_genres, has_media, has_country)
 _ENTITY_CONFIG: dict[str, tuple[str, str, bool, bool, bool, bool]] = {
@@ -1014,14 +1027,17 @@ async def execute_search(
     if valkey is not None:
         try:
             # Every part of the key is the caller's, so the cache lives under the shared key budget. An answer with no
-            # hit costs little to recompute and is not stored; the rest compete by how many hits they matched.
+            # hit costs little to recompute and is not stored; the rest compete by how many hits they matched. The
+            # total is the same for every page of one query, so it alone would let one popular query walked over many
+            # offsets hold every slot: a page with no rows is not stored, and a deeper page weighs less than the first,
+            # so first pages (what most callers read) displace it.
             await store_within_budget(
                 valkey,
                 cache=CACHE_SEARCH,
                 key=key,
                 value=json.dumps(response),
                 ttl=_SEARCH_CACHE_TTL,
-                cost=total,
+                cost=_page_cost(total, limit, offset) if results_rows else 0,
                 min_cost=1,
             )
         except Exception as exc:

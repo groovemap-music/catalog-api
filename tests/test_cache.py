@@ -98,3 +98,23 @@ async def test_set_within_budget_swallows_a_valkey_failure() -> None:
     with patch("api.cache.record_cache_write_failure") as failure:
         await RecommendCache(refusing).set_within_budget("k", {"a": 1}, ttl=60)
     assert failure.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_set_within_budget_passes_the_cost_to_the_store() -> None:
+    """A similar-artist write carries its cost, so it no longer weighs 0 (gm-catalog-api-5w36)."""
+    from unittest.mock import patch
+
+    with patch("api.cache.store_within_budget", new=AsyncMock()) as store:
+        await RecommendCache(AsyncMock()).set_within_budget("k", {"a": 1}, ttl=60, cost=900)
+    assert store.await_args.kwargs["cost"] == 900
+
+
+def test_search_page_cost_falls_with_depth() -> None:
+    """Deep pages of one query weigh less than its first page, and the first page weighs the total."""
+    from api.queries.search_queries import _page_cost
+
+    assert _page_cost(600, 20, 0) == 600
+    assert _page_cost(600, 20, 20) == 300
+    assert _page_cost(600, 20, 980) < _page_cost(600, 20, 20)
+    assert _page_cost(0, 20, 0) == 0

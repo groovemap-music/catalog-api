@@ -45,8 +45,12 @@ class RecommendCache:
         except Exception as exc:
             record_cache_write_failure(self._cache, exc)
 
-    async def set_within_budget(self, key: str, value: dict[str, Any], ttl: int | None = None) -> None:
-        """Like :meth:`set`, for a key an anonymous caller can mint: the write is skipped once the key budget is spent."""
+    async def set_within_budget(self, key: str, value: dict[str, Any], ttl: int | None = None, *, cost: int | None = None) -> None:
+        """Like :meth:`set`, for a key an anonymous caller can mint: the write is skipped once the key budget is spent.
+
+        ``cost`` is the deterministic size of the work behind the value (see :func:`store_within_budget`): without it
+        every entry weighs 0, so whoever fills the budget first keeps heavier results out until the TTL ends.
+        """
         try:
             await store_within_budget(
                 self._valkey,
@@ -54,6 +58,7 @@ class RecommendCache:
                 key=key,
                 value=json.dumps(value, default=str),
                 ttl=ttl or self._default_ttl,
+                cost=cost,
             )
         except Exception as exc:
             record_cache_write_failure(self._cache, exc)

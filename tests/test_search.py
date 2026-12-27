@@ -60,6 +60,11 @@ class TestSearchEndpointBasic:
 
         assert response.status_code == 503
 
+    def test_search_422_when_offset_is_past_the_cap(self, test_client: TestClient) -> None:
+        from api.queries.search_queries import MAX_SEARCH_OFFSET
+
+        assert test_client.get(f"/api/search?q=blue&offset={MAX_SEARCH_OFFSET + 1}").status_code == 422
+
     def test_search_422_when_query_too_short(self, test_client: TestClient) -> None:
         response = test_client.get("/api/search?q=ab")
         assert response.status_code == 422  # FastAPI validation rejects min_length=3
@@ -1093,7 +1098,44 @@ class TestSearchQueryAsyncFunctions:
         assert "facets" in result
         assert "results" in result
         assert "pagination" in result
-        mock_valkey.setex.assert_awaited_once()
+        # A page with no rows costs little to recompute and must not hold a slot (gm-catalog-api-5w36).
+        mock_valkey.setex.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_execute_search_stores_a_page_with_rows_by_its_depth(self) -> None:
+        from api.queries.search_queries import execute_search
+
+        row = {"type": "artist", "id": "1", "name": "Blue Note", "rank": 0.9, "highlight": "Blue", "year": None, "genres": None}
+        mock_cursor = AsyncMock()
+        mock_cursor.fetchall = AsyncMock(return_value=[row])
+        mock_cursor.fetchone = AsyncMock(return_value={"total": 600})
+        mock_cursor.__aenter__ = AsyncMock(return_value=mock_cursor)
+        mock_cursor.__aexit__ = AsyncMock(return_value=False)
+        mock_conn = AsyncMock()
+        mock_conn.cursor = MagicMock(return_value=mock_cursor)
+        mock_conn.__aenter__ = AsyncMock(return_value=mock_conn)
+        mock_conn.transaction = MagicMock(return_value=_transaction())
+        mock_conn.__aexit__ = AsyncMock(return_value=False)
+        mock_pool = MagicMock()
+        mock_pool.connection = MagicMock(return_value=mock_conn)
+        mock_valkey = AsyncMock()
+        mock_valkey.get = AsyncMock(return_value=None)
+
+        with (
+            patch("api.queries.search_queries.execute_sql", new_callable=AsyncMock),
+            patch("api.queries.search_queries.native_ids_for_pairs", new=AsyncMock(return_value={})),
+            patch("api.queries.search_queries._run_results", new=AsyncMock(return_value=[row])),
+            patch("api.queries.search_queries._run_total", new=AsyncMock(return_value=600)),
+            patch("api.queries.search_queries._run_type_counts", new=AsyncMock(return_value={})),
+            patch("api.queries.search_queries._run_decade_facets", new=AsyncMock(return_value=[])),
+            patch("api.queries.search_queries._run_genre_facets", new=AsyncMock(return_value=[])),
+            patch("api.queries.search_queries._run_media_facets", new=AsyncMock(return_value=[])),
+            patch("api.queries.search_queries.store_within_budget", new=AsyncMock()) as store,
+        ):
+            await execute_search(mock_pool, mock_valkey, "blue", ["artist"], [], None, None, 20, 0)
+            await execute_search(mock_pool, mock_valkey, "blue", ["artist"], [], None, None, 20, 40)
+
+        assert [call.kwargs["cost"] for call in store.await_args_list] == [600, 200]
 
     @pytest.mark.asyncio
     async def test_execute_search_no_valkey(self) -> None:
