@@ -218,7 +218,7 @@ async def similar_artists(
     # impression records a list having been shown, and the request that filled the cache
     # is not the request that shows it to the next caller.
     if _cache:
-        await _cache.set(cache_key, response_data, ttl=_SIMILARITY_CACHE_TTL)
+        await _cache.set_within_budget(cache_key, response_data, ttl=_SIMILARITY_CACHE_TTL)
 
     response_data["similar"] = response_data["similar"][:limit]
     await _record_similar_impressions(current_user, response_data["similar"], precomputed)

@@ -39,6 +39,7 @@ from psycopg import sql
 from psycopg.errors import QueryCanceled
 from psycopg.rows import dict_row
 
+from api.cache_budget import store_within_budget
 from api.identity import native_ids_for_pairs
 from api.telemetry import CACHE_SEARCH, cache_get, record_cache_write_failure
 from api.valkey_keys import valkey_key
@@ -51,6 +52,9 @@ ALL_TYPES: list[str] = ["artist", "label", "master", "release"]
 # Search cache TTL (1 hour — longer than the old 5 min to reduce cold cache
 # frequency for high-cardinality terms like "Rock" that take ~9s to compute)
 _SEARCH_CACHE_TTL = 3600
+# 2,000 answers of at most 64 KB: 128 MB at the very most.
+_SEARCH_MAX_KEYS = 2_000
+_SEARCH_MAX_VALUE_BYTES = 65_536
 
 # Maps entity type → (table, name_field, has_year, has_genres, has_media, has_country)
 _ENTITY_CONFIG: dict[str, tuple[str, str, bool, bool, bool, bool]] = {
@@ -1011,7 +1015,19 @@ async def execute_search(
     # successful, fully PostgreSQL-backed search response.
     if valkey is not None:
         try:
-            await valkey.setex(key, _SEARCH_CACHE_TTL, json.dumps(response))
+            # Every part of the key is the caller's, so the cache lives under the shared key budget. An answer with no
+            # hit costs little to recompute and is not stored; the rest compete by how many hits they matched.
+            await store_within_budget(
+                valkey,
+                cache=CACHE_SEARCH,
+                key=key,
+                value=json.dumps(response),
+                ttl=_SEARCH_CACHE_TTL,
+                max_keys=_SEARCH_MAX_KEYS,
+                max_value_bytes=_SEARCH_MAX_VALUE_BYTES,
+                cost=total,
+                min_cost=1,
+            )
         except Exception as exc:
             record_cache_write_failure(CACHE_SEARCH, exc)
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-from typing import Any
+from typing import Any, Literal
 
 import structlog
 from fastapi import APIRouter, HTTPException, Request
@@ -14,6 +14,7 @@ from limits import parse as parse_rate_limit
 from pydantic import BaseModel, field_validator
 from sse_starlette.sse import EventSourceResponse
 
+from api.cache_budget import store_within_budget
 from api.dependencies import authenticate_app_token, is_app_token, validate_token
 from api.limiter import caller_key_func, limiter
 from api.nlq.budget import DailyQueryBudget
@@ -44,6 +45,7 @@ logger = structlog.get_logger(__name__)
 
 router = APIRouter()
 _SUGGESTIONS_CACHE_TTL = 300  # 5 minutes
+_SUGGESTIONS_MAX_KEYS = 2_000  # about 1 KB each
 _DEFAULT_RATE_LIMIT = NLQConfig.rate_limit
 _nlq_config: NLQConfig = NLQConfig()
 _engine: NLQEngine | None = None
@@ -171,17 +173,37 @@ def _cache_key(query: str, context: dict[str, Any] | None = None) -> str:
     return valkey_key(f"nlq:{digest}")
 
 
+# The panes graph-explorer's navigation ships (`data-pane` in explore/static/index.html). Anything else is refused with a 422
+# rather than answered with the Explore defaults and cached under a key the caller chose (gm-catalog-api-53q1).
+SuggestionPane = Literal[
+    "explore", "trends", "path", "search", "insights", "genres", "credits", "fit", "collection", "wantlist", "recommendations", "gaps"
+]
+
+# `focus` is the open node's name, which graph-explorer sends on its own, and a Discogs name has no length limit
+# the catalog can rely on. A longer value is still answered (the suggestions only use its first 120 characters) but is
+# never cached, so it cannot be a 422 the visitor did not cause.
+MAX_CACHED_FOCUS_LENGTH = 255
+MAX_CACHED_FOCUS_TYPE_LENGTH = 32
+
+
+def _suggestions_key(pane: str, focus: str | None, focus_type: str | None) -> str:
+    """The cache key for one suggestions answer; the free-text parts are hashed so its length is fixed."""
+    digest = hashlib.sha256(f"{(focus or '').strip()}\x00{focus_type or ''}".encode()).hexdigest()[:16]
+    return valkey_key(f"nlq:suggest:{pane}:{digest}")
+
+
 @router.get("/api/nlq/suggestions")
 @limiter.limit("100/minute")
 async def nlq_suggestions(
     request: Request,  # noqa: ARG001
-    pane: str = "explore",
+    pane: SuggestionPane = "explore",
     focus: str | None = None,
     focus_type: str | None = None,
 ) -> JSONResponse:
     """Return dynamic suggested queries for the Ask pill."""
-    cache_key = valkey_key(f"nlq:suggest:{pane}:{focus or ''}:{focus_type or ''}")
-    if _valkey is not None:
+    cacheable = len(focus or "") <= MAX_CACHED_FOCUS_LENGTH and len(focus_type or "") <= MAX_CACHED_FOCUS_TYPE_LENGTH
+    cache_key = _suggestions_key(pane, focus, focus_type)
+    if _valkey is not None and cacheable:
         try:
             cached = await cache_get(_valkey, cache_key, cache=CACHE_NLQ_SUGGESTIONS)
             if cached is not None:
@@ -192,9 +214,17 @@ async def nlq_suggestions(
     suggestions = build_suggestions(pane=pane, focus=focus, focus_type=focus_type)
     payload = {"suggestions": suggestions}
 
-    if _valkey is not None:
+    if _valkey is not None and cacheable:
         try:
-            await _valkey.setex(cache_key, _SUGGESTIONS_CACHE_TTL, json.dumps(payload))
+            # A caller picks `focus`, so the keys it can mint are not a fixed set: the key budget bounds them.
+            await store_within_budget(
+                _valkey,
+                cache=CACHE_NLQ_SUGGESTIONS,
+                key=cache_key,
+                value=json.dumps(payload),
+                ttl=_SUGGESTIONS_CACHE_TTL,
+                max_keys=_SUGGESTIONS_MAX_KEYS,
+            )
         except Exception as exc:
             record_cache_write_failure(CACHE_NLQ_SUGGESTIONS, exc)
 

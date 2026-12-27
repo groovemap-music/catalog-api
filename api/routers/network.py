@@ -12,6 +12,7 @@ from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse
 from neo4j.exceptions import ClientError as Neo4jClientError
 
+from api.cache_budget import store_within_budget
 from api.limiter import limiter
 from api.queries import network_queries
 from api.queries.removed import mark_fields
@@ -27,6 +28,8 @@ _neo4j: Any = None
 _valkey: Any = None
 
 # Cache TTL for centrality and cluster results (1 hour — moderately expensive)
+# Both keys carry the caller's artist id, so these caches live under the shared key budget (gm-catalog-api-53q1).
+_ANON_CACHE_MAX_KEYS = 2_000
 _NETWORK_CACHE_TTL = 3600
 
 
@@ -142,7 +145,14 @@ async def artist_centrality(
 
     if _valkey:
         try:
-            await _valkey.setex(cache_key, _NETWORK_CACHE_TTL, json.dumps(response))
+            await store_within_budget(
+                _valkey,
+                cache=CACHE_NETWORK_CENTRALITY,
+                key=cache_key,
+                value=json.dumps(response),
+                ttl=_NETWORK_CACHE_TTL,
+                max_keys=_ANON_CACHE_MAX_KEYS,
+            )
         except Exception as exc:
             record_cache_write_failure(CACHE_NETWORK_CENTRALITY, exc)
 
@@ -199,7 +209,14 @@ async def artist_cluster(
 
     if _valkey:
         try:
-            await _valkey.setex(cache_key, _NETWORK_CACHE_TTL, json.dumps(response))
+            await store_within_budget(
+                _valkey,
+                cache=CACHE_NETWORK_CLUSTER,
+                key=cache_key,
+                value=json.dumps(response),
+                ttl=_NETWORK_CACHE_TTL,
+                max_keys=_ANON_CACHE_MAX_KEYS,
+            )
         except Exception as exc:
             record_cache_write_failure(CACHE_NETWORK_CLUSTER, exc)
 

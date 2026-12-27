@@ -210,3 +210,53 @@ async def test_extract_user_id_rejects_challenge_token() -> None:
 
     access = _sign_jwt({"sub": "00000000-0000-4000-8000-0000000000a1", "email": "x@y.com", "exp": 9_999_999_999}, secret)
     assert await nlq_router._extract_user_id(_fake_request(access)) == "00000000-0000-4000-8000-0000000000a1"  # type: ignore[arg-type]
+
+
+def _client(valkey: AsyncMock | None):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from api.nlq.config import NLQConfig
+    from api.routers import nlq as nlq_router
+
+    nlq_router.configure(NLQConfig(), engine=None, valkey=valkey, jwt_secret=None)
+    app = FastAPI()
+    app.include_router(nlq_router.router)
+    return TestClient(app)
+
+
+def test_every_pane_graph_explorer_ships_is_accepted() -> None:
+    panes = ["explore", "trends", "path", "search", "insights", "genres", "credits", "fit", "collection", "wantlist", "recommendations", "gaps"]
+    with _client(None) as client:
+        for pane in panes:
+            assert client.get("/api/nlq/suggestions", params={"pane": pane}).status_code == 200, pane
+
+
+def test_an_unknown_pane_is_refused_and_nothing_is_cached() -> None:
+    valkey = AsyncMock()
+    valkey.get = AsyncMock(return_value=None)
+    with _client(valkey) as client:
+        response = client.get("/api/nlq/suggestions", params={"pane": "p" * 5000})
+    assert response.status_code == 422
+    valkey.get.assert_not_awaited()
+    valkey.setex.assert_not_awaited()
+
+
+def test_a_focus_over_255_characters_is_answered_but_never_cached() -> None:
+    """graph-explorer sends the open node's name by itself, so a long real name must not become a 422."""
+    valkey = AsyncMock()
+    valkey.get = AsyncMock(return_value=None)
+    with _client(valkey) as client:
+        response = client.get("/api/nlq/suggestions", params={"pane": "explore", "focus": "N" * 300, "focus_type": "artist"})
+        long_type = client.get("/api/nlq/suggestions", params={"pane": "explore", "focus": "Kraftwerk", "focus_type": "t" * 300})
+    assert response.status_code == 200
+    assert len(response.json()["suggestions"]) >= 4
+    assert long_type.status_code == 200
+    valkey.get.assert_not_awaited()
+    valkey.setex.assert_not_awaited()
+
+
+def test_the_suggestions_key_does_not_grow_with_the_focus() -> None:
+    from api.routers.nlq import _suggestions_key
+
+    assert len(_suggestions_key("explore", "N" * 255, "artist")) == len(_suggestions_key("explore", "a", "artist"))
