@@ -85,8 +85,70 @@ just set.
 `catalog-admin-setup --unlock EMAIL` clears every lock and failure count of the account, account-wide
 and for each address, at once. It reads nothing from PostgreSQL and asks for no password; run it where
 the API's `VALKEY_*` settings apply. The addresses the account signed in from stay remembered. The
-client address is the one Uvicorn resolves for peers in `FORWARDED_ALLOW_IPS`, so behind the reverse
-proxy it is the caller's real address, and a caller cannot choose it with a header.
+client address is the one Uvicorn resolves for peers in `FORWARDED_ALLOW_IPS`, so, when every proxy
+in the chain is trusted (below), it is the caller's real address, and a caller cannot choose it with a header.
+
+**Sign-in protection needs each visitor's own address.** The throttle (and the per-address rate limit) only
+tell visitors apart if their own address reaches catalog-api. If any proxy in the chain is not trusted by
+the next hop, every visitor arrives as that proxy's address, and then the per-address limit locks everybody
+out together and the known-address exemption protects nobody. Each hop must trust the one in front of it:
+
+| Hop | Setting | What it must hold |
+|---|---|---|
+| Reverse proxy | its forwarding config (Traefik and Caddy do it by default; nginx: `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` and `X-Forwarded-Proto $scheme`) | append the address it saw to `X-Forwarded-For` |
+| graph-explorer | `EXPLORE_FORWARDED_ALLOW_IPS` in the deployment `.env` (the container's `FORWARDED_ALLOW_IPS`) | the proxy's address, never `*` |
+| operations-console | `DASHBOARD_FORWARDED_ALLOW_IPS` in the deployment `.env` (the container's `FORWARDED_ALLOW_IPS`) | the proxy's address, never `*` |
+| catalog-api | `FORWARDED_ALLOW_IPS` (default `172.20.0.0/16`) | the network graph-explorer and operations-console reach it from, never `*` |
+
+**Check it, with one account.** Sign in to graph-explorer (any account, yours included) and open
+`/api/auth/me` through the same URL visitors use, once from your home network and once from another (a
+phone off Wi-Fi). The answer carries `client_address`: the address catalog-api resolved for that very
+request. It is yours only, never logged or stored, and sent `Cache-Control: no-store`. Using a token from
+the sign-in response:
+
+```bash
+curl -s -H "Authorization: Bearer $TOKEN" https://groovemap.example.com/api/auth/me | jq -r .client_address
+```
+
+Each network must show its own public address (an IPv6 one shows the full address; sign-in protection
+counts its /64). If both show the proxy's address (for example `172.20.0.1` or an address in the
+`groovemap` subnet), a hop in the table is not trusted: fix its setting and run it again. This proves
+the reverse proxy, graph-explorer and catalog-api. operations-console is its own front door: it forwards
+the address it observed, so set `DASHBOARD_FORWARDED_ALLOW_IPS` as its guide says, and its sign-in goes
+through the same catalog-api setting.
+
+**The warning is for larger sites.** catalog-api also logs a warning with `alert=login_shared_address`
+when **ten or more different accounts** attempt to sign in from one address within an hour (at most once
+a minute, with the count and no email, address or hash). A home server with a handful of accounts never
+reaches ten, so there the warning stays silent and the check above is the way to know. Where it fires,
+either one source is trying many accounts or the chain is untrusted. It is in the API's JSON log
+(`docker compose logs api | rg login_shared_address`). The count lives in Valkey
+(`login_addr_accts:*`, a HyperLogLog of account digests named by an address digest, gone within two
+hours).
+
+Uvicorn's access log in the same `docker compose logs api` output also prints the address it resolved
+for each request, as plain text, for example (Uvicorn 0.52.4 with a trusted proxy sending
+`X-Forwarded-For: 203.0.113.9`):
+
+```text
+INFO:     203.0.113.9:0 - "GET /api/health HTTP/1.1" 200 OK
+```
+
+The port is always `0` once the address comes from the header. This log is on the container's stdout,
+not in `/logs/api.log`. Treat it as a cross-check only: it sits at the INFO level, so `LOG_LEVEL=WARNING`
+silences it.
+
+**After upgrading.** Addresses of IPv6 owners were stored as full addresses before; they match nothing
+until the next sign-in from there stores the /64, so until then that owner's address is a stranger to
+the account-wide lock. IPv4 entries are unchanged and still match.
+
+**Which address counts.** An IPv6 visitor is counted by its /64 (a home network's privacy addresses change
+daily inside one /64), and an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) as the IPv4 address. For the
+sign-in throttle that means a /64 has one pair limit: an attacker who rotates through its own /64 gets 11
+guesses at one account in the first hour and 4 an hour after that, not 11 per address. The account-wide
+schedule (18 in the first hour, then 4 an hour, from addresses the account has never signed in from) is
+unchanged, and the owner's address changing inside their /64 stays a known address. The per-address
+rate limit still keys on the full address.
 
 ## Deactivating an account
 

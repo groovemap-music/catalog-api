@@ -51,12 +51,28 @@ caller sends directly is never read here.
 * Valkey being unavailable fails open (a rate-limited warning): sign-in keeps working under the per-address
   limit. A throttle that took login down with Valkey would be a worse outage than the gap it closes.
 
+**Which address.** An IPv6 client changes its address within its /64 (privacy extensions), so the pair
+limit and the known addresses use the /64, and an IPv4-mapped IPv6 address (``::ffff:a.b.c.d``) counts as
+the IPv4 address (``client_address``). Effect on the distributed attacker above: one /64 is one address, so
+it gets one pair schedule (11 guesses in the first hour, then 4 an hour) and not one per address it can
+rotate through; it is still held to the account-wide schedule, which is unchanged. The owner's changing
+address inside their /64 stays known. The per-address limiter (api/limiter.py) still keys on the full
+address.
+
+**Shared address.** All of this assumes each visitor's own address reaches this service. If a proxy in the
+chain is not trusted, every visitor shares the proxy's address, and the per-address limit then locks
+everybody out together. ``observe_address`` counts the distinct accounts attempted from one address in
+the current hour (a Valkey HyperLogLog named by a digest of the address, holding only digests of the
+accounts) and, from ``SHARED_ADDRESS_ACCOUNTS`` of them, logs ``alert=login_shared_address`` (at most once
+a minute) with the count and no email, address or digest. See docs/admin-guide.md.
+
 Nothing here logs the email, the password, the address or the hash.
 """
 
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import time
 from typing import Any
 
@@ -87,6 +103,11 @@ MAX_KNOWN_ADDRESSES = 50
 UNAVAILABLE_WARNING_INTERVAL_SECONDS = 60.0
 _last_unavailable_warning: float | None = None
 
+# Distinct accounts attempted from one address within an hour before it is reported as shared.
+SHARED_ADDRESS_ACCOUNTS = 10
+SHARED_ADDRESS_WINDOW_SECONDS = 3600
+_last_shared_warning: float | None = None
+
 LOCKED_DETAIL = "Too many failed sign-in attempts; try again later"
 
 
@@ -112,9 +133,64 @@ def _pair_digest(email: str, address: str) -> str:
     return hashlib.sha256(f"{email.strip().lower()}\n{address}".encode()).hexdigest()[:32]
 
 
+def normalise_address(address: str) -> str:
+    """The unit the throttle counts: an IPv6 address by its /64, an IPv4-mapped IPv6 address as IPv4.
+
+    Anything that is not an IP address (a test client, a unix socket) is returned as it is.
+    """
+    try:
+        ip = ipaddress.ip_address(address.split("%", 1)[0])
+    except ValueError:
+        return address
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return str(ip.ipv4_mapped)
+        return str(ipaddress.ip_network(f"{ip}/64", strict=False))
+    return str(ip)
+
+
 def client_address(request: Request) -> str:
-    """The trusted client address: ``request.client.host`` as Uvicorn's proxy-header handling left it."""
-    return get_remote_address(request)
+    """The trusted client address, normalised: ``request.client.host`` as Uvicorn's proxy-header handling left it."""
+    return normalise_address(get_remote_address(request))
+
+
+def _shared_key(address: str, now: float) -> str:
+    bucket = int(now // SHARED_ADDRESS_WINDOW_SECONDS)
+    return valkey_key(f"login_addr_accts:{bucket}:{hashlib.sha256(address.encode()).hexdigest()[:32]}")
+
+
+async def observe_address(valkey: Any, email: str, address: str) -> int:
+    """Note that ``email`` was attempted from ``address`` and report an address many accounts share.
+
+    Returns the distinct accounts seen from the address this hour (0 when Valkey is unavailable). From
+    ``SHARED_ADDRESS_ACCOUNTS`` it logs ``login_shared_address``, at most once a minute: either one source is
+    spraying accounts, or a proxy between the clients and this service is not trusted and every visitor
+    arrives as one address. Best effort: it never blocks or fails a sign-in.
+    """
+    global _last_shared_warning
+    if valkey is None:
+        return 0
+    now = time.time()
+    key = _shared_key(address, now)
+    try:
+        await valkey.pfadd(key, _account_digest(email))
+        await valkey.expire(key, 2 * SHARED_ADDRESS_WINDOW_SECONDS)
+        accounts = int(await valkey.pfcount(key))
+    except VALKEY_UNAVAILABLE_ERRORS:
+        _warn_unavailable("observe")
+        return 0
+    if accounts >= SHARED_ADDRESS_ACCOUNTS:
+        mono = time.monotonic()
+        if _last_shared_warning is None or mono - _last_shared_warning >= UNAVAILABLE_WARNING_INTERVAL_SECONDS:
+            _last_shared_warning = mono
+            logger.warning(
+                "⚠️ Many accounts sign in from one address: if this is not an attack, a proxy is not trusted "
+                "(FORWARDED_ALLOW_IPS) and every visitor shares one address",
+                alert="login_shared_address",
+                accounts_this_hour=accounts,
+                threshold=SHARED_ADDRESS_ACCOUNTS,
+            )
+    return accounts
 
 
 def _keys(email: str, address: str) -> tuple[str, str, str, str]:
@@ -267,6 +343,7 @@ async def reserve_attempt(valkey: Any, email: str, address: str, user_id: str | 
     """
     if valkey is None:
         return False
+    await observe_address(valkey, email, address)
     known, field = _known_lookup(email, user_id, address)
     try:
         result = await valkey.eval(

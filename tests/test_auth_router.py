@@ -409,6 +409,33 @@ class TestPasswordChangedRevocation:
         )
         assert response.status_code == 200
 
+    def test_me_tells_the_caller_the_address_the_service_resolved_for_it(
+        self,
+        test_client: TestClient,
+        mock_valkey: AsyncMock,
+        mock_cur: AsyncMock,
+    ) -> None:
+        """One account is enough to see whether the proxy chain is trusted; the answer is for the caller only."""
+        mock_valkey.get = AsyncMock(return_value=None)
+        mock_cur.fetchone = AsyncMock(return_value=make_sample_user_row())
+        client = TestClient(test_client.app, client=("2001:db8:7:7::9", 50000))
+        response = client.get("/api/auth/me", headers={"Authorization": f"Bearer {make_test_jwt()}"})
+        assert response.status_code == 200
+        assert response.json()["client_address"] == "2001:db8:7:7::9"
+        assert response.headers["cache-control"] == "no-store"
+
+    def test_a_forged_forwarded_for_is_not_the_address_it_reports(
+        self,
+        test_client: TestClient,
+        mock_valkey: AsyncMock,
+        mock_cur: AsyncMock,
+    ) -> None:
+        mock_valkey.get = AsyncMock(return_value=None)
+        mock_cur.fetchone = AsyncMock(return_value=make_sample_user_row())
+        client = TestClient(test_client.app, client=("198.51.100.4", 50000))
+        response = client.get("/api/auth/me", headers={"Authorization": f"Bearer {make_test_jwt()}", "X-Forwarded-For": "192.0.2.99"})
+        assert response.json()["client_address"] == "198.51.100.4"
+
 
 class TestTwoFactorRecovery:
     """Tests for POST /api/auth/2fa/recovery."""

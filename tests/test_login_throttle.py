@@ -59,12 +59,14 @@ class FakeValkey:
         self.clock = clock
         self.data: dict[str, str] = {}
         self.hashes: dict[str, dict[str, str]] = {}
+        self.sets: dict[str, set[str]] = {}
         self.expires: dict[str, float] = {}
 
     def _live(self, key: str) -> str | None:
         if key in self.expires and self.expires[key] <= self.clock.now:
             self.data.pop(key, None)
             self.hashes.pop(key, None)
+            self.sets.pop(key, None)
             self.expires.pop(key, None)
         return self.data.get(key)
 
@@ -137,6 +139,22 @@ class FakeValkey:
             self._lock_after(acct_fail, acct_lock, int(acct_free), now, base, cap, ttl)
             return [0, n, 1]
         return [0, n, 0]
+
+    async def pfadd(self, key: str, *values: str) -> int:
+        await asyncio.sleep(0)
+        self._live(key)
+        self.sets.setdefault(key, set()).update(values)
+        return 1
+
+    async def pfcount(self, key: str) -> int:
+        await asyncio.sleep(0)
+        self._live(key)
+        return len(self.sets.get(key, set()))
+
+    async def expire(self, key: str, seconds: int) -> int:
+        await asyncio.sleep(0)
+        self.expires[key] = self.clock.now + seconds
+        return 1
 
     async def delete(self, *keys: str) -> int:
         await asyncio.sleep(0)
@@ -543,7 +561,7 @@ def test_valkey_down_fails_open_like_the_per_address_limiter(test_client: TestCl
     altogether, no token could be used, and sign-in is a 503: tests/test_dependency_outage.py.)
     """
     broken = MagicMock()
-    for name in ("eval", "delete", "set"):
+    for name in ("eval", "delete", "set", "pfadd", "expire", "pfcount"):
         setattr(broken, name, AsyncMock(side_effect=OutOfMemoryError("OOM command not allowed")))
     broken.get = AsyncMock(return_value=None)
     monkeypatch.setattr(auth_router, "_valkey", broken)
@@ -554,7 +572,7 @@ def test_valkey_down_fails_open_like_the_per_address_limiter(test_client: TestCl
 
 def test_outage_warning_is_rate_limited_and_leaks_nothing(test_client: TestClient, mock_cur: AsyncMock, monkeypatch: pytest.MonkeyPatch) -> None:
     broken = MagicMock()
-    for name in ("eval", "delete", "set"):
+    for name in ("eval", "delete", "set", "pfadd", "expire", "pfcount"):
         setattr(broken, name, AsyncMock(side_effect=ValkeyConnectionError("down")))
     monkeypatch.setattr(auth_router, "_valkey", broken)
     monkeypatch.setattr(throttle, "_last_unavailable_warning", None)
@@ -725,3 +743,130 @@ def test_admin_login_upgrades_a_legacy_hash(
     assert len(updates) == 1
     assert updates[0].args[1][2] == legacy
     assert updates[0].args[1][0].startswith("pbkdf2_sha256$")
+
+
+# --------------------------------------------------------------------------- #
+# Which address counts: IPv6 by its /64, IPv4-mapped as IPv4
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("198.51.100.7", "198.51.100.7"),
+        ("2001:db8:1:2:aaaa:bbbb:cccc:dddd", "2001:db8:1:2::/64"),
+        ("2001:db8:1:2:1111:2222:3333:4444", "2001:db8:1:2::/64"),
+        ("2001:db8:1:3::1", "2001:db8:1:3::/64"),
+        ("::ffff:198.51.100.7", "198.51.100.7"),
+        ("fe80::1%eth0", "fe80::/64"),
+        ("testclient", "testclient"),
+    ],
+)
+def test_addresses_are_counted_by_their_unit(raw: str, expected: str) -> None:
+    assert throttle.normalise_address(raw) == expected
+
+
+def test_one_slash_64_gets_one_pair_schedule_not_one_per_address(test_client: TestClient, mock_cur: AsyncMock, valkey: FakeValkey) -> None:
+    """An attacker rotating through its /64 is one address to the pair limit (11 guesses, then 4 an hour)."""
+    _account(mock_cur)
+    codes = [_code(_login(test_client, "wrong", ip=f"2001:db8:1:2::{i:x}")) for i in range(1, throttle.FREE_FAILURES + 4)]
+    assert codes == [401] * (throttle.FREE_FAILURES + 1) + [429, 429]
+
+
+def test_a_different_slash_64_is_a_different_address(test_client: TestClient, mock_cur: AsyncMock, valkey: FakeValkey) -> None:
+    _account(mock_cur)
+    codes = [_code(_login(test_client, "wrong", ip=f"2001:db8:1:{i:x}::1")) for i in range(1, throttle.FREE_FAILURES + 3)]
+    assert codes == [401] * (throttle.FREE_FAILURES + 2)
+
+
+def test_a_distributed_attacker_in_one_slash_64_gets_the_pair_schedule_only(
+    test_client: TestClient, mock_cur: AsyncMock, valkey: FakeValkey, clock: Clock
+) -> None:
+    """Rotating through one /64 reaches the password check 11 times in the first hour, then 4 an hour."""
+    _account(mock_cur)
+    per_hour: list[int] = []
+    n = 0
+    for _hour in range(4):
+        reached = 0
+        for _minute in range(60):
+            n += 1
+            reached += _code(_login(test_client, "wrong", ip=f"2001:db8:9:9::{n:x}")) == 401
+            clock.advance(60)
+        per_hour.append(reached)
+    assert per_hour[0] == 11
+    assert per_hour[1:] == [4, 4, 4]
+
+
+def test_the_owner_changing_address_inside_their_slash_64_stays_known(test_client: TestClient, mock_cur: AsyncMock, valkey: FakeValkey) -> None:
+    _account(mock_cur)
+    assert _code(_login(test_client, RIGHT, ip="2001:db8:5:5::1")) == 200
+    for i in range(throttle.ACCOUNT_FREE_FAILURES + 2):
+        _login(test_client, "wrong", ip=f"203.0.113.{i + 1}")
+    assert _code(_login(test_client, RIGHT, ip="2001:db8:5:5:abcd:ef01:2345:6789")) == 200
+
+
+def test_an_ipv4_mapped_address_is_the_ipv4_address(test_client: TestClient, mock_cur: AsyncMock, valkey: FakeValkey) -> None:
+    _account(mock_cur)
+    assert _code(_login(test_client, RIGHT, ip="198.51.100.9")) == 200
+    for i in range(throttle.ACCOUNT_FREE_FAILURES + 2):
+        _login(test_client, "wrong", ip=f"203.0.113.{i + 1}")
+    assert _code(_login(test_client, RIGHT, ip="::ffff:198.51.100.9")) == 200
+
+
+# --------------------------------------------------------------------------- #
+# Sign-ins for many accounts from one address are reported, without personal data
+# --------------------------------------------------------------------------- #
+@pytest.mark.asyncio
+async def test_many_accounts_from_one_address_are_reported_without_personal_data(
+    valkey: FakeValkey, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events: list[tuple[str, dict[str, object]]] = []
+    monkeypatch.setattr(throttle, "logger", SimpleNamespace(warning=lambda msg, **kw: events.append((msg, kw))))
+    monkeypatch.setattr(throttle, "_last_shared_warning", None)
+    for i in range(throttle.SHARED_ADDRESS_ACCOUNTS + 5):
+        await throttle.reserve_attempt(valkey, f"person{i}@example.com", "192.0.2.77", None)
+    assert events, "expected a login_shared_address warning"
+    assert len(events) == 1  # rate limited
+    assert events[0][1]["alert"] == "login_shared_address"
+    assert events[0][1]["accounts_this_hour"] >= throttle.SHARED_ADDRESS_ACCOUNTS
+    rendered = repr(events) + repr(valkey.data) + repr(valkey.hashes) + repr(valkey.sets) + repr(list(valkey.expires))
+    assert "example.com" not in rendered
+    assert "192.0.2.77" not in rendered
+
+
+@pytest.mark.asyncio
+async def test_one_account_or_few_accounts_from_one_address_are_not_reported(valkey: FakeValkey, monkeypatch: pytest.MonkeyPatch) -> None:
+    events: list[object] = []
+    monkeypatch.setattr(throttle, "logger", SimpleNamespace(warning=lambda _msg, **kw: events.append(kw)))
+    monkeypatch.setattr(throttle, "_last_shared_warning", None)
+    for i in range(30):
+        await throttle.reserve_attempt(valkey, f"person{i % (throttle.SHARED_ADDRESS_ACCOUNTS - 1)}@example.com", "192.0.2.78", None)
+    assert events == []
+
+
+@pytest.mark.asyncio
+async def test_the_shared_address_count_starts_over_each_hour(valkey: FakeValkey, clock: Clock) -> None:
+    for i in range(3):
+        await throttle.observe_address(valkey, f"p{i}@example.com", "192.0.2.79")
+    clock.advance(throttle.SHARED_ADDRESS_WINDOW_SECONDS)
+    assert await throttle.observe_address(valkey, "p9@example.com", "192.0.2.79") == 1
+
+
+@pytest.mark.asyncio
+async def test_observing_never_fails_a_sign_in_when_valkey_is_down() -> None:
+    broken = MagicMock()
+    broken.pfadd = AsyncMock(side_effect=ValkeyConnectionError("down"))
+    assert await throttle.observe_address(broken, "a@example.com", "192.0.2.1") == 0
+    assert await throttle.observe_address(None, "a@example.com", "192.0.2.1") == 0
+
+
+@pytest.mark.asyncio
+async def test_after_the_upgrade_ipv4_entries_still_match_and_full_ipv6_entries_do_not(valkey: FakeValkey, clock: Clock) -> None:
+    """Known addresses an older release stored: an IPv4 one is the same string, so it still matches; a full IPv6
+    one was hashed as written and matches nothing until the next sign-in from there stores the /64."""
+    user = "00000000-0000-0000-0000-000000000042"
+    for stored in ("198.51.100.7", "2001:db8:5:5:abcd:ef01:2345:6789"):
+        await valkey.eval(
+            throttle._REMEMBER_ADDRESS, 2, throttle.known_key(user), "pw", throttle._known_field(user, stored), clock.now, 10_000.0, 50, clock.now
+        )
+    known = valkey.live_hash(throttle.known_key(user))
+    assert throttle._known_field(user, throttle.normalise_address("198.51.100.7")) in known
+    assert throttle._known_field(user, throttle.normalise_address("2001:db8:5:5:abcd:ef01:2345:6789")) not in known

@@ -11,6 +11,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request,
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from psycopg.rows import dict_row
+from slowapi.util import get_remote_address
 from valkey.exceptions import ValkeyError
 
 from api import login_throttle
@@ -338,9 +339,16 @@ async def logout(
 
 @router.get("/api/auth/me")
 async def get_me(
+    request: Request,
     current_user: Annotated[dict[str, Any], Depends(_require_user)],
 ) -> JSONResponse:
-    """Get the current authenticated user's information."""
+    """Get the current authenticated user's information.
+
+    ``client_address`` is the address this service resolved for THIS request (``request.client.host`` after
+    Uvicorn's proxy-header handling). Opened from two networks it shows whether every proxy in the chain is
+    trusted, with a single account (docs/admin-guide.md). It goes only to the signed-in caller, is never
+    logged or stored, and the response is marked ``no-store``.
+    """
     if _pool is None:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -375,7 +383,9 @@ async def get_me(
             "is_active": user["is_active"],
             "created_at": user["created_at"].isoformat(),
             "totp_enabled": bool(user.get("totp_enabled", False)),
-        }
+            "client_address": get_remote_address(request),
+        },
+        headers={"Cache-Control": "no-store"},
     )
 
 
