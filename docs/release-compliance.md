@@ -33,11 +33,13 @@ flowchart TD
   similar-artist integration tests) against them. Run it locally before submitting a change
   to the collection sync or to the native identity read paths; it is the only gate that
   proves those statements against the real tables rather than a mock.
-- `just integration-valkey` is outside `just check` but runs in the shared CI integration lane after `just test-integration`. With the images present it takes about 64 s (measured on 3871de1). In CI (`CI` set) a missing Docker, a skipped test or an empty collection fails the lane instead of passing it; both integration scripts enforce this. It needs
+- `just integration-valkey` is outside `just check` but runs in the shared CI integration lane
+  after `just test-integration`. In CI (`CI` set) it fails when Docker is missing, when any test
+  is skipped, or when no test is collected; locally a missing Docker skips it cleanly. It needs
   Docker, fills a throwaway production-pinned Valkey under `noeviction` and checks the
-  write-rejection paths against it and a throwaway PostgreSQL. Run it before changing
-  `api/valkey_errors.py`, `tests/noeviction_valkey.py`, or a Valkey write site. See
-  [valkey-noeviction-verification.md](valkey-noeviction-verification.md).
+  write-rejection paths against it and a throwaway PostgreSQL. With the images present it takes
+  about 64 s. Run it before changing `api/valkey_errors.py`, `tests/noeviction_valkey.py`, or a
+  Valkey write site. See [valkey-noeviction-verification.md](valkey-noeviction-verification.md).
 - `just secret-scan` is the narrow gitleaks capability used by both local and shared CI gates.
 - `just check` runs formatting, linting, contract checks, type checks, the non-integration test
   suite with coverage, secret scans, wheel construction, installed-wheel smoke tests,
