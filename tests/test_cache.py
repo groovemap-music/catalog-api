@@ -97,4 +97,4 @@ async def test_set_within_budget_swallows_a_valkey_failure() -> None:
     refusing.zrangebyscore = AsyncMock(side_effect=ConnectionError("down"))
     with patch("api.cache.record_cache_write_failure") as failure:
         await RecommendCache(refusing).set_within_budget("k", {"a": 1}, ttl=60)
-    failure.assert_called_once()
+    assert failure.call_count == 1
