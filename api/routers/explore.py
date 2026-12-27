@@ -549,13 +549,15 @@ async def strata(
     return JSONResponse(content=payload)
 
 
-@router.get("/api/collaborators/{artist_id}")
+@router.get("/api/collaborators/{artist_id:path}")
 @limiter.limit("30/minute")
 async def get_collaborators(
     request: Request,  # noqa: ARG001
     artist_id: str,
     limit: int = Query(20, ge=1, le=100),
 ) -> JSONResponse:
+    if is_refused_identifier(artist_id):
+        return unknown_route()
     if not _neo4j_driver:
         return JSONResponse(content={"error": "Service not ready"}, status_code=503)
 

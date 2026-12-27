@@ -1435,6 +1435,8 @@ The response is identical either way.
 - `person1` (required) — First person name
 - `person2` (required) — Second person name
 
+`{name}` (and `{artist_id}` on `/api/collaborators`) may contain `/`, sent as `%2F` or as written, so `AC/DC` can be asked for. A name ending in `/profile` or `/timeline` is read as that sub-route: repeat the suffix to ask for such a person (`/api/credits/person/x%2Fprofile/profile`). An empty value or one with a `.` or `..` segment is a 404.
+
 **Query parameters for `/api/credits/person/{name}`:**
 
 - `limit` — Credits per page (1–500, default: 100)
