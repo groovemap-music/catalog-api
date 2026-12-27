@@ -16,6 +16,7 @@ Cypher and the cache sweep are pinned by the unit tests, and what this proves is
 from __future__ import annotations
 
 import json
+import uuid
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock
@@ -25,10 +26,11 @@ import pytest_asyncio
 from common import AsyncResilientNeo4jDriver
 
 import api.activity as activity
+import api.nlq.budget as budget
 import api.routers.activity as activity_router
 from api.auth import _hash_password
 from api.models import ErasureRequest
-from tests.test_real_databases import TEST_USER_ID, postgres_pool
+from tests.test_real_databases import TEST_USER_EMAIL, TEST_USER_ID, postgres_pool
 
 
 if TYPE_CHECKING:
@@ -43,7 +45,7 @@ pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
 PASSWORD = "integration-erasure-password"
 
-_RESET = "TRUNCATE activity.events, activity.impressions, activity.event_idempotency, activity.erasures"
+_RESET = "TRUNCATE activity.events, activity.impressions, activity.event_idempotency, activity.erasures, activity.consent_grants"
 
 
 def _clean_valkey() -> AsyncMock:
@@ -150,3 +152,165 @@ async def test_two_retry_passes_at_once_never_take_the_same_erasure(pool: AsyncP
 
     assert outcome["completed"] is True
     assert second_pass == [[]]
+
+
+# --- the account's address, consent and question budget leave with it (gm-catalog-api-j7jt) ---------------------
+
+_OTHER_EMAIL = "someone-else@catalog-api.invalid"
+_SEED_OTHER = "INSERT INTO users (id, email, hashed_password, is_active) VALUES (%s, %s, 'x', TRUE) ON CONFLICT (id) DO NOTHING"
+_AUDIT = "INSERT INTO admin_audit_log (admin_id, action, target, details) VALUES (%s, %s, %s, %s::jsonb)"
+_CONSENT = "INSERT INTO activity.consent_grants (user_id, purpose) VALUES (%s, %s)"
+
+
+class _FailingBudgetDelete:
+    """A Valkey whose delete fails until told otherwise: the per-user budget key is the step that cannot finish."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+        self.broken = True
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    async def delete(self, *keys: str) -> int:
+        if self.broken:
+            raise ConnectionError("valkey went away")
+        return int(await self._inner.delete(*keys))
+
+
+async def _fake_valkey() -> Any:
+    import fakeredis
+
+    return fakeredis.FakeAsyncRedis(decode_responses=True)
+
+
+async def _text_hits(pool: AsyncPostgreSQLPool, needle: str) -> set[str]:
+    """Every ``table.column`` of the public and activity schemas whose text contains ``needle``, any case."""
+    async with pool.connection() as conn, conn.cursor() as cursor:
+        await cursor.execute(
+            "SELECT table_schema, table_name, column_name FROM information_schema.columns c "
+            "WHERE table_schema IN ('public', 'activity') "
+            "AND table_name IN (SELECT table_name FROM information_schema.tables WHERE table_schema = c.table_schema AND table_type = 'BASE TABLE')"
+        )
+        columns = list(await cursor.fetchall())
+        hits: set[str] = set()
+        for schema, table, column in columns:
+            await cursor.execute(
+                f'SELECT 1 FROM "{schema}"."{table}" WHERE "{column}"::text ILIKE %s LIMIT 1',  # noqa: S608 - identifiers come from the catalog
+                (f"%{needle}%",),
+            )
+            if await cursor.fetchone():
+                hits.add(f"{table}.{column}")
+        return hits
+
+
+async def test_an_erasure_removes_the_address_consent_and_budget_key_and_only_this_accounts(pool: AsyncPostgreSQLPool) -> None:
+    other = uuid.UUID("00000000-0000-0000-0000-000000000077")
+    async with pool.connection() as conn, conn.cursor() as cursor:
+        await cursor.execute(_SEED_OTHER, (other, _OTHER_EMAIL))
+        await cursor.execute("TRUNCATE admin_audit_log, activity.consent_grants")
+        # Written before the fix, by sign-in's own spelling and by an operator's padded, upper-case one.
+        await cursor.execute(_AUDIT, (TEST_USER_ID, "admin.login", TEST_USER_EMAIL, '{"success": false}'))
+        await cursor.execute(_AUDIT, (TEST_USER_ID, "admin.login", f"  {TEST_USER_EMAIL.upper()} ", None))
+        # Written since: the account id.
+        await cursor.execute(_AUDIT, (TEST_USER_ID, "admin.login", str(TEST_USER_ID), '{"success": false}'))
+        # Another account's rows, one of which merely mentions the first account's local part.
+        await cursor.execute(_AUDIT, (other, "admin.login", _OTHER_EMAIL, '{"success": false}'))
+        await cursor.execute(_AUDIT, (other, "dlq.purge", "integration-queue", None))
+        await cursor.execute(_CONSENT, (TEST_USER_ID, "product_analytics"))
+        await cursor.execute(_CONSENT, (TEST_USER_ID, "model_training"))
+        await cursor.execute(_CONSENT, (other, "product_analytics"))
+
+    inner = await _fake_valkey()
+    mine, theirs = budget.user_counter_keys(str(TEST_USER_ID)), budget.user_counter_keys(str(other))
+    for key in (*mine, *theirs, "nlq-budget:all-callers"):
+        await inner.set(key, "3")
+    valkey = _FailingBudgetDelete(inner)
+    activity_router.configure(pool, valkey, _RestoredGraph())
+
+    response = await activity_router.request_erasure(ErasureRequest(password=PASSWORD), {"sub": str(TEST_USER_ID)})
+
+    # The one step that failed is reported, and the erasure stays open and retryable.
+    [failure] = json.loads(response.body)["incomplete"]
+    assert failure.startswith("Valkey deletion failed")
+    [(_, completed_at, notes)] = await _erasure_rows(pool)
+    assert completed_at is None
+    assert notes["pending"] == ["valkey"]
+    assert all([await inner.exists(key) for key in mine]), "the budget keys are still there while the step is owed"
+
+    # The relational half is already done: address and consent are gone, in the same transaction as the erasure.
+    assert not await _text_hits(pool, TEST_USER_EMAIL)
+    async with pool.connection() as conn, conn.cursor() as cursor:
+        await cursor.execute("SELECT count(*) FROM activity.consent_grants WHERE user_id = %s", (TEST_USER_ID,))
+        assert (await cursor.fetchone())[0] == 0
+        await cursor.execute("SELECT action, target, details FROM admin_audit_log WHERE admin_id = %s ORDER BY created_at, id", (TEST_USER_ID,))
+        rows = await cursor.fetchall()
+    assert [(action, target) for action, target, _ in rows] == [
+        ("admin.login", "erased-account"),
+        ("admin.login", "erased-account"),
+        ("admin.login", str(TEST_USER_ID)),
+    ], "every row and its action stay; only the address is gone"
+    assert rows[0][2] == {"success": False, "target_erased": True}
+    assert rows[1][2] == {"target_erased": True}
+
+    # Retrying while the store is still down changes nothing and fails the same way; once it is back it finishes.
+    assert (await activity_router.retry_pending_erasures())[0]["completed"] is False
+    valkey.broken = False
+    [outcome] = await activity_router.retry_pending_erasures()
+    assert outcome["completed"] is True
+    [(_, completed_at, _)] = await _erasure_rows(pool)
+    assert completed_at is not None
+    assert not [key for key in mine if await inner.exists(key)]
+
+    # Another account is untouched: its audit rows, consent and budget keys.
+    async with pool.connection() as conn, conn.cursor() as cursor:
+        await cursor.execute("SELECT action, target FROM admin_audit_log WHERE admin_id = %s ORDER BY action", (other,))
+        assert await cursor.fetchall() == [("admin.login", _OTHER_EMAIL), ("dlq.purge", "integration-queue")]
+        await cursor.execute("SELECT count(*) FROM activity.consent_grants WHERE user_id = %s", (other,))
+        assert (await cursor.fetchone())[0] == 1
+    assert all([await inner.exists(key) for key in theirs]), "another account's budget keys stay"
+    assert await inner.exists("nlq-budget:all-callers"), "the all-callers count stays"
+
+    # Nothing anywhere names the address; the id survives only where it must (docs/identity-and-activity.md).
+    assert not await _text_hits(pool, TEST_USER_EMAIL)
+    assert await _text_hits(pool, str(TEST_USER_ID)) == {"users.id", "users.email", "admin_audit_log.admin_id", "admin_audit_log.target"}
+    async for key in inner.scan_iter(match="*"):
+        # The one key that names the id on purpose: the session-revocation marker, which expires with the longest token.
+        assert str(TEST_USER_ID) not in key or key.startswith("password_changed:")
+        assert TEST_USER_EMAIL not in key.lower()
+
+    # Running it again is safe: nothing is owed, so nothing runs.
+    assert await activity_router.retry_pending_erasures() == []
+
+
+async def test_a_grant_cannot_outlive_an_erasure(pool: AsyncPostgreSQLPool) -> None:
+    """A grant that reaches the database after the soft-erase writes nothing; one that got there first is deleted."""
+    async with pool.connection() as conn, conn.cursor() as cursor:
+        await cursor.execute("TRUNCATE activity.consent_grants")
+    activity_router.configure(pool, _clean_valkey(), _RestoredGraph())
+    await activity_router.request_erasure(ErasureRequest(password=PASSWORD), {"sub": str(TEST_USER_ID)})
+    async with pool.connection() as conn, conn.cursor() as cursor:
+        await cursor.execute(activity_router._INSERT_GRANT, ("product_analytics", str(TEST_USER_ID), str(TEST_USER_ID), "product_analytics"))
+        assert await cursor.fetchone() is None
+        await cursor.execute("SELECT count(*) FROM activity.consent_grants WHERE user_id = %s", (TEST_USER_ID,))
+        assert (await cursor.fetchone())[0] == 0
+
+
+async def test_the_one_off_command_scrubs_the_rows_of_accounts_erased_before_the_fix(pool: AsyncPostgreSQLPool) -> None:
+    """Erased earlier, the account's address is no longer on the users row; its `admin_id` still finds the rows."""
+    from api.admin_setup import _SCRUB_ERASED_AUDIT_SQL
+
+    async with pool.connection() as conn, conn.cursor() as cursor:
+        await cursor.execute("TRUNCATE admin_audit_log")
+        await cursor.execute(_AUDIT, (TEST_USER_ID, "admin.login", "gone@catalog-api.invalid", '{"success": false}'))
+        await cursor.execute(_AUDIT, (TEST_USER_ID, "admin.login", str(TEST_USER_ID), None))
+        # An account still in use keeps its rows.
+        await cursor.execute(_SEED_OTHER, (uuid.UUID("00000000-0000-0000-0000-000000000078"), _OTHER_EMAIL))
+        await cursor.execute(_AUDIT, ("00000000-0000-0000-0000-000000000078", "admin.login", _OTHER_EMAIL, None))
+        await cursor.execute(
+            "UPDATE users SET email = %s, is_active = FALSE WHERE id = %s", (f"erased+{TEST_USER_ID}@invalid.groovemap", TEST_USER_ID)
+        )
+        await cursor.execute(_SCRUB_ERASED_AUDIT_SQL, ("erased-account",))
+        assert cursor.rowcount == 1
+        await cursor.execute("SELECT target FROM admin_audit_log ORDER BY target")
+        assert [row[0] for row in await cursor.fetchall()] == sorted([_OTHER_EMAIL, "erased-account", str(TEST_USER_ID)])

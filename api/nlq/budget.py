@@ -43,6 +43,12 @@ def _counter_key(day: date, scope: str) -> str:
     return valkey_key(f"nlq-budget:{day.isoformat()}{suffix}")
 
 
+def user_counter_keys(user_id: str, *, now: datetime | None = None) -> list[str]:
+    """Every per-user budget key that can exist now: the days a counter's two-day life and clock skew allow."""
+    today = (now or datetime.now(UTC)).astimezone(UTC).date()
+    return [_counter_key(today + timedelta(days=offset), f"user:{user_id}") for offset in (-2, -1, 0, 1)]
+
+
 def seconds_until_reset(now: datetime) -> int:
     """Whole seconds from ``now`` until the next UTC midnight, when the day's budget starts afresh (at least 1)."""
     midnight = datetime.combine(now.astimezone(UTC).date() + timedelta(days=1), datetime.min.time(), tzinfo=UTC)
