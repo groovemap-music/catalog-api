@@ -133,7 +133,7 @@ async def admin_login(request: Request, body: AdminLoginRequest) -> JSONResponse
     # Always verify password before checking is_active to prevent timing oracle
     password_ok = await verify_password(body.password, admin["hashed_password"])
     if not password_ok or not admin["is_active"]:
-        await record_audit_entry(pool=_pool, admin_id=str(admin["id"]), action="admin.login", target=body.email, details={"success": False})
+        await record_audit_entry(pool=_pool, admin_id=str(admin["id"]), action="admin.login", target=str(admin["id"]), details={"success": False})
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Incorrect email or password")
 
     await login_throttle.record_success(_valkey, body.email, address, counted_account=counted_account)
@@ -141,7 +141,7 @@ async def admin_login(request: Request, body: AdminLoginRequest) -> JSONResponse
 
     if not admin.get("is_admin"):
         await record_audit_entry(
-            pool=_pool, admin_id=str(admin["id"]), action="admin.login", target=body.email, details={"success": False, "reason": "not_admin"}
+            pool=_pool, admin_id=str(admin["id"]), action="admin.login", target=str(admin["id"]), details={"success": False, "reason": "not_admin"}
         )
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admin access required")
 
@@ -152,7 +152,7 @@ async def admin_login(request: Request, body: AdminLoginRequest) -> JSONResponse
         admin_id = str(admin["id"])
         if body.totp_code is None:
             await record_audit_entry(
-                pool=_pool, admin_id=admin_id, action="admin.login", target=body.email, details={"success": False, "reason": "totp_required"}
+                pool=_pool, admin_id=admin_id, action="admin.login", target=str(admin["id"]), details={"success": False, "reason": "totp_required"}
             )
             return JSONResponse(
                 status_code=status.HTTP_401_UNAUTHORIZED,
@@ -162,7 +162,11 @@ async def admin_login(request: Request, body: AdminLoginRequest) -> JSONResponse
         if check.failure_reason is not None:
             logger.warning("⚠️ Failed admin 2FA attempt", user_id=admin_id, reason=check.failure_reason, attempts=check.failed_attempts)
             await record_audit_entry(
-                pool=_pool, admin_id=admin_id, action="admin.login", target=body.email, details={"success": False, "reason": check.failure_reason}
+                pool=_pool,
+                admin_id=admin_id,
+                action="admin.login",
+                target=str(admin["id"]),
+                details={"success": False, "reason": check.failure_reason},
             )
             check.raise_for_failure()
         await reset_totp_failures(_pool, admin_id)
@@ -177,7 +181,7 @@ async def admin_login(request: Request, body: AdminLoginRequest) -> JSONResponse
     # Signed in: password, operator rights and second factor all proven.
     await login_throttle.remember_address(_valkey, str(admin["id"]), address, credential_issued_at)
     logger.info("✅ Admin logged in", user_id=str(admin["id"]))
-    await record_audit_entry(pool=_pool, admin_id=str(admin["id"]), action="admin.login", target=body.email, details={"success": True})
+    await record_audit_entry(pool=_pool, admin_id=str(admin["id"]), action="admin.login", target=str(admin["id"]), details={"success": True})
 
     return JSONResponse(
         content=AdminLoginResponse(access_token=access_token, expires_in=expires_in).model_dump(),

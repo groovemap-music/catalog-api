@@ -43,6 +43,7 @@ from api.auth import (
 from api.cache import RecommendCache
 from api.dependencies import UnifiedAuth, require_admin, require_user, require_user_or_app_token
 from api.models import ActivityOutcomeRequest, ConsentUpdateRequest, ErasureRequest
+from api.nlq.budget import user_counter_keys
 from api.snapshot_store import SnapshotStore
 from api.totp_replay import accept_totp_code
 from api.totp_replay import step_key as totp_step_key
@@ -150,9 +151,15 @@ ORDER BY purpose, granted_at DESC, id DESC
 # A grant is idempotent because it writes only when no active grant exists: the
 # `WHERE NOT EXISTS` makes the second identical request a no-op rather than a second row,
 # and `RETURNING` is what tells the handler whether anything actually changed.
+#
+# It selects from the user's row `FOR SHARE` and only while the account is active, so it serialises with an
+# erasure: the erasure's soft-erase holds that row locked until it commits, the grant then waits and finds the
+# account inactive (no row written), and a grant that took the lock first commits before the erasure's own
+# consent delete runs. Either way no grant outlives an erasure.
 _INSERT_GRANT = """
 INSERT INTO activity.consent_grants (user_id, purpose)
-SELECT %s::uuid, %s
+SELECT users.id, %s
+FROM (SELECT id FROM users WHERE id = %s::uuid AND is_active FOR SHARE) AS users
 WHERE NOT EXISTS (
     SELECT 1 FROM activity.consent_grants
     WHERE user_id = %s::uuid AND purpose = %s AND revoked_at IS NULL
@@ -257,7 +264,7 @@ async def set_consent(
 
     async with pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
         if body.granted:
-            await execute_sql(cur, _INSERT_GRANT, (user_id, purpose, user_id, purpose))
+            await execute_sql(cur, _INSERT_GRANT, (purpose, user_id, user_id, purpose))
         else:
             await execute_sql(cur, _REVOKE_GRANT, (user_id, purpose))
         changed = await cur.fetchone() is not None
@@ -392,6 +399,21 @@ SET email = %s,
 WHERE id = %s::uuid
 """
 
+# Consent is deleted, not revoked: a revoked row would still say who once consented. Its readers treat a
+# missing row as no consent (the analytics engine inner-joins `consent_grants` on `revoked_at IS NULL`).
+_DELETE_CONSENT = "DELETE FROM activity.consent_grants WHERE user_id = %s::uuid"
+
+# Failed admin sign-ins written before the audit log stopped holding the address carry it in `target`. The
+# match reads the address from the users row (before the soft-erase replaces it) and compares it the way
+# sign-in normalises one: trimmed and lower-cased. The row and its `action` stay; only the address goes.
+# Rows about any other account are never matched: the comparison is to this account's own address.
+_SCRUB_AUDIT_TARGET = """
+UPDATE admin_audit_log
+SET target = %s,
+    details = COALESCE(details, '{}'::jsonb) || '{"target_erased": true}'::jsonb
+WHERE lower(btrim(target)) = (SELECT lower(btrim(email)) FROM users WHERE id = %s::uuid)
+"""
+
 _SELECT_CREDENTIALS = "SELECT hashed_password, totp_secret, totp_enabled FROM users WHERE id = %s::uuid"
 
 _DETACH_DELETE_USER = "MATCH (u:User {id: $user_id}) DETACH DELETE u"
@@ -484,6 +506,7 @@ _EXPORT_SECTIONS: tuple[tuple[str, str, bool], ...] = (
 )
 
 _ERASED_EMAIL_DOMAIN = "invalid.groovemap"
+ERASED_AUDIT_TARGET = "erased-account"
 
 
 def _jsonable(value: Any) -> Any:
@@ -582,6 +605,9 @@ async def _erase_postgres(user_id: str, subject_id: UUID, requested_at: datetime
         # this UPDATE proceeds, so the DELETE below sees and removes its token; one that comes after finds the
         # account inactive and creates nothing. Deleting first let a mint insert behind the DELETE and leave a
         # token row of the erased account behind (gm-catalog-api-fps4).
+        # Before the soft-erase replaces the address this matches on.
+        await execute_sql(cur, _SCRUB_AUDIT_TARGET, (ERASED_AUDIT_TARGET, user_id))
+
         await execute_sql(
             cur,
             _SOFT_ERASE_USER,
@@ -590,6 +616,8 @@ async def _erase_postgres(user_id: str, subject_id: UUID, requested_at: datetime
 
         for statement in _USER_OWNED_DELETES:
             await execute_sql(cur, statement, (user_id,))
+        # After the soft-erase: it holds the users row, which a consent grant needs (see `_INSERT_GRANT`).
+        await execute_sql(cur, _DELETE_CONSENT, (user_id,))
 
     erasure_id = str(record["id"]) if record else ""
     logger.info(
@@ -674,6 +702,8 @@ async def _erase_valkey(user_id: str) -> str | None:
                     totp_step_key(user_id),
                     # The addresses the account signed in from (api/login_throttle.py), kept up to 90 days.
                     login_throttle.known_key(user_id),
+                    # The per-user daily question budget (api/nlq/budget.py), one key per UTC day it was spent on.
+                    *user_counter_keys(user_id),
                 ]
             )
         )

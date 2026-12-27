@@ -5,6 +5,7 @@ Usage:
     catalog-admin-setup --reset-password user@example.com    # new password; roles stay as they are
     catalog-admin-setup --demote admin@example.com           # remove operator rights; the account stays
     catalog-admin-setup --unlock user@example.com            # clear the account's failed-sign-in locks
+    catalog-admin-setup --scrub-erased-audit                 # one-off: drop addresses left in the audit log of accounts erased earlier
     catalog-admin-setup --list
 
 ``--email`` and ``--reset-password`` prompt for the password. It may also come from the
@@ -272,6 +273,36 @@ def unlock_sign_in(client: Any, email: str) -> int:
     return removed
 
 
+# Audit rows written before the audit log stopped holding addresses, for accounts erased before erasure scrubbed
+# them. Erasure can no longer find them by address (the users row holds a marker), but the row's `admin_id` still
+# names the erased account, and only an address (an '@') is removed: ids, queue names and the like stay.
+_SCRUB_ERASED_AUDIT_SQL = """
+UPDATE admin_audit_log AS log
+SET target = %s,
+    details = COALESCE(log.details, '{}'::jsonb) || '{"target_erased": true}'::jsonb
+FROM users
+WHERE users.id = log.admin_id
+  AND users.is_active = FALSE
+  AND users.email LIKE 'erased+%%@invalid.groovemap'
+  AND log.target LIKE '%%@%%'
+"""
+
+
+def scrub_erased_audit(conninfo: str) -> int:
+    """Remove the addresses still held in the audit log rows of accounts that are already erased.
+
+    A one-off for deployments that erased accounts before erasure scrubbed the log. Never run at startup;
+    safe to run again (a scrubbed row no longer holds an '@'). Returns the rows changed.
+    """
+    from api.routers.activity import ERASED_AUDIT_TARGET  # noqa: PLC0415 - only this command needs the router module
+
+    with psycopg.connect(conninfo) as conn, conn.cursor() as cur:
+        cur.execute(_SCRUB_ERASED_AUDIT_SQL, (ERASED_AUDIT_TARGET,))
+        changed = cur.rowcount
+    print(f"✅ {changed} audit log row(s) of erased accounts scrubbed.")
+    return changed
+
+
 def list_admins(conninfo: str) -> None:
     """List all admin accounts (email + active status)."""
     with psycopg.connect(conninfo) as conn, conn.cursor() as cur:
@@ -314,11 +345,14 @@ def main() -> None:
     action.add_argument("--reset-password", metavar="EMAIL", help="Set a new password for an existing account; its roles stay unchanged")
     action.add_argument("--demote", metavar="EMAIL", help="Remove operator rights from an account")
     action.add_argument("--unlock", metavar="EMAIL", help="Clear the account's failed-sign-in locks (every address)")
+    action.add_argument(
+        "--scrub-erased-audit", action="store_true", help="One-off: remove addresses left in the audit log by accounts erased earlier"
+    )
     action.add_argument("--list", action="store_true", help="List existing operator accounts")
 
     args = parser.parse_args()
 
-    if not (args.list or args.email or args.reset_password or args.demote or args.unlock):
+    if not (args.list or args.email or args.reset_password or args.demote or args.unlock or args.scrub_erased_audit):
         parser.print_help()
         sys.exit(1)
 
@@ -335,6 +369,9 @@ def main() -> None:
     try:
         if args.list:
             list_admins(conninfo)
+            return
+        if args.scrub_erased_audit:
+            scrub_erased_audit(conninfo)
             return
         if args.demote:
             demote_admin(conninfo, args.demote)

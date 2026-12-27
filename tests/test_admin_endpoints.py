@@ -2373,7 +2373,7 @@ class TestAuditLogging:
         success_call = [c for c in calls if c.kwargs.get("details", {}).get("success") is True]
         assert len(success_call) == 1
         assert success_call[0].kwargs["action"] == "admin.login"
-        assert success_call[0].kwargs["target"] == TEST_ADMIN_EMAIL
+        assert success_call[0].kwargs["target"] == TEST_ADMIN_ID, "the account id, never the address"
 
     @patch("api.routers.admin.record_audit_entry", new_callable=AsyncMock)
     def test_login_failure_records_audit(self, mock_audit: AsyncMock, test_client: TestClient, mock_cur: AsyncMock) -> None:
@@ -2388,6 +2388,19 @@ class TestAuditLogging:
         mock_audit.assert_called_once()
         assert mock_audit.call_args.kwargs["action"] == "admin.login"
         assert mock_audit.call_args.kwargs["details"]["success"] is False
+        assert mock_audit.call_args.kwargs["target"] == TEST_ADMIN_ID, "the account id, never the address"
+
+    @patch("api.routers.admin.record_audit_entry", new_callable=AsyncMock)
+    def test_login_for_an_address_with_no_account_writes_no_audit_row(
+        self, mock_audit: AsyncMock, test_client: TestClient, mock_cur: AsyncMock
+    ) -> None:
+        """No account means no admin_id to attribute a row to, so the typed address is stored nowhere."""
+        mock_cur.fetchone = AsyncMock(return_value=None)
+
+        resp = test_client.post("/api/admin/auth/login", json={"email": "nobody@example.test", "password": "wrongpassword"})
+
+        assert resp.status_code == 401
+        mock_audit.assert_not_called()
 
     @patch("api.routers.admin.record_audit_entry", new_callable=AsyncMock)
     def test_login_non_admin_records_audit(self, mock_audit: AsyncMock, test_client: TestClient, mock_cur: AsyncMock) -> None:

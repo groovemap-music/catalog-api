@@ -347,16 +347,61 @@ caller, across every store, in this order:
      It comes before the deletions because it locks the row an app-token mint also locks: a
      mint that got there first has committed, so the deletion below removes its token, and a
      later one finds the account inactive and creates nothing (gm-catalog-api-fps4).
+   - Scrub the address from the admin audit log: every `admin_audit_log` row whose `target`
+     equals the account's address (compared trimmed and lower-cased, the way sign-in
+     normalises one) gets `target = 'erased-account'` and `details.target_erased = true`. The
+     row, its `admin_id`, its `action` and its time stay, so the log still shows that the event
+     happened; no row about another account matches. It runs before the soft-erase, which
+     replaces the address it reads.
    - Delete `catalog_item_moves` (the native-id merge's ledger of the user's re-pointed copies
      and artifacts), `observations`, `collection_snapshots`, `owned_copies`,
      `user_collections`, `user_wantlists`, `sync_history`, `app_tokens`, and OAuth tokens, in
      that dependency order (leaves before the rows they reference).
+   - Delete the account's `activity.consent_grants` rows (not revoke: a revoked row still says
+     who once consented). A missing row means no consent for every reader: the analytics
+     engine only selects subjects with an unrevoked grant. A grant racing the erasure cannot
+     survive it: the grant statement takes the `users` row `FOR SHARE` and writes only while
+     the account is active, and the soft-erase holds that row until commit, so the grant
+     either finds the account inactive and writes nothing, or commits first and is deleted here.
 2. **Neo4j**: `DETACH DELETE` the user's node.
 3. **Valkey**: `RecommendCache.invalidate_user`, plus the snapshot user-count key and any sync
-   lock/cooldown keys, then a verification scan for surviving per-user recommendation keys — an
+   lock/cooldown keys, and the per-user daily question budget keys
+   (`nlq-budget:<day>:user:<id>`, for every day one can still exist), then a verification scan for surviving per-user recommendation keys — an
    erasure is not a request path, so a survivor is reported and the step is owed and retried
    (below), never passed over in silence.
 4. **Revoke the caller's own token.**
+
+### What an erasure keeps, and why
+
+After a complete erasure no table or key holds the account's address, and the id survives only here:
+
+| Where | Why it stays |
+|---|---|
+| `users.id`, and `users.email` as the marker `erased+<id>@invalid.groovemap` (the row is soft-erased in place) | Two foreign keys point at it with no cascade, and the row is what refuses the account's old tokens. |
+| `admin_audit_log.admin_id` and `.action`, `.created_at` | The audit trail of what happened must show that the event did; the id is a foreign key. |
+| `admin_audit_log.target` holding the id | Failed admin sign-ins now record the account id, not the address. |
+| Valkey `password_changed:<id>` | The session-revocation marker that ends every token the account holds; it expires with the longest token lifetime. |
+| `activity.erasures` | The durable record that the erasure happened; its `notes` lose the id once nothing is owed. |
+
+Failed admin sign-ins record the account id as `target`. A sign-in for an address with no
+account writes no audit row at all (an audit row needs an `admin_id`), so a mistyped or probed
+address is stored nowhere; repeated attempts are visible in the sign-in throttle and the request
+log, not in this table. The address of an account is not changeable by any route or command, so
+there is no earlier address to scrub.
+
+Rows written before this change hold the address in `target`. A later erasure of a live account
+scrubs them. Accounts **already erased** can no longer be matched by address, but their rows still
+carry the account's `admin_id`, so the operator runs the one-off command (never run at startup,
+safe to repeat) once per deployment:
+
+    catalog-admin-setup --scrub-erased-audit
+
+It sets `target = 'erased-account'` on the rows whose `admin_id` is an erased account and whose
+`target` holds an `@`.
+
+Erasure is reported complete only once the cross-store steps, including the budget keys, have
+cleared; a failed step is listed in `incomplete`, the `activity.erasures` row stays open, and
+the retry loop finishes it. Every step is idempotent, so running it again is safe.
 
 Consent revocation is not a prerequisite; erasure implies it. `account.erasure_requested` is
 emitted *before* the procedure runs (so a concurrent reader sees the request in the stream),

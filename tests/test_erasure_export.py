@@ -21,6 +21,7 @@ from uuid import UUID
 import pytest
 from fastapi.testclient import TestClient
 
+import api.nlq.budget as budget
 import api.routers.activity as activity_router
 from tests.conftest import TEST_USER_ID
 
@@ -199,7 +200,22 @@ class TestErasureProcedure:
             f"totp:last_step:{TEST_USER_ID}",
             # The addresses the account signed in from (api/login_throttle.py).
             f"login_known:{TEST_USER_ID}",
+            # The per-user daily question budget, one key per day it can still exist for.
+            *budget.user_counter_keys(str(TEST_USER_ID)),
         }
+        assert all(f":user:{TEST_USER_ID}" in key for key in budget.user_counter_keys(str(TEST_USER_ID)))
+
+    def test_the_address_is_scrubbed_and_consent_deleted_in_the_same_transaction(
+        self, test_client: TestClient, auth_headers: dict[str, str], mock_cur: MagicMock
+    ) -> None:
+        test_client.post("/api/user/erasure", json={"password": PASSWORD}, headers=auth_headers)
+
+        executed = statements(mock_cur)
+        scrub = index_of(executed, "UPDATE admin_audit_log")
+        assert scrub < index_of(executed, "UPDATE users"), "the address is read before the soft-erase replaces it"
+        assert index_of(executed, "UPDATE users") < index_of(executed, "DELETE FROM activity.consent_grants")
+        assert "lower(btrim(target))" in executed[scrub]
+        assert "SET target = %s" in executed[scrub] and "DELETE" not in executed[scrub], "the row and its action stay"
 
     def test_every_session_of_the_account_ends_not_only_the_callers(
         self, test_client: TestClient, auth_headers: dict[str, str], mock_valkey: AsyncMock
