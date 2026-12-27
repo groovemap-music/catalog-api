@@ -12,8 +12,8 @@ import structlog
 from common.config import valkey_key
 
 import api.import_cache as import_cache
-from api.cache_budget import index_key, store_within_budget
-from api.telemetry import CACHE_EXPLORE, CACHE_STRATA, CACHE_TRENDS
+from api.cache_budget import BUDGETS, index_key, store_within_budget
+from api.telemetry import CACHE_SEARCH
 
 
 def _marker(state: str) -> str:
@@ -181,7 +181,7 @@ async def test_a_finished_sql_load_waits_for_the_graph_then_invalidates_once() -
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cache", [CACHE_EXPLORE, CACHE_TRENDS, CACHE_STRATA])
+@pytest.mark.parametrize("cache", sorted(set(BUDGETS) - {CACHE_SEARCH}))
 async def test_a_full_budget_accepts_new_writes_after_invalidation(cache: str) -> None:
     """The budget index sits outside the invalidated families: left behind, a full cache stayed full and refused writes."""
     valkey = _store()

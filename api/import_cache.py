@@ -29,10 +29,10 @@ from typing import Any, Final
 
 import structlog
 
-from api.cache_budget import cost_key, index_key
+from api.cache_budget import BUDGETS, cost_key, index_key
 from api.queries.helpers import run_single
 from api.reattach_trigger import _LATCH_PRESENT, _LATEST_COMPLETE, DISCOGS_DATA_TYPES, _scalar
-from api.telemetry import CACHE_EXPAND, CACHE_EXPLORE, CACHE_STRATA, CACHE_TRENDS
+from api.telemetry import CACHE_SEARCH
 from api.valkey_keys import valkey_key, valkey_pattern, with_legacy_keys, with_legacy_patterns
 from api.valkey_routing import strict_valkey
 
@@ -84,7 +84,9 @@ def observed_state() -> str | None:
 # Each budgeted cache keeps its live-key index at <prefix>budget:<cache>:index (api/cache_budget.py). It lives outside the
 # families above, so it is deleted by name: left behind, a full budget stays full for up to 24 h after the pages it counts
 # are gone, and every new write is refused.
-_BUDGETED_CACHES: Final = (CACHE_EXPLORE, CACHE_TRENDS, CACHE_STRATA, CACHE_EXPAND)
+# Every declared cache but search is in an invalidated family above (search:* expires on its own hour), so its index goes
+# with its keys. Derived from BUDGETS so a new cache cannot be left out.
+_BUDGETED_CACHES: Final = tuple(cache for cache in BUDGETS if cache != CACHE_SEARCH)
 
 
 async def latest_discogs_version(pool: Any) -> str | None:
