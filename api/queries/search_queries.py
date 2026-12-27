@@ -52,9 +52,9 @@ ALL_TYPES: list[str] = ["artist", "label", "master", "release"]
 # Search cache TTL (1 hour — longer than the old 5 min to reduce cold cache
 # frequency for high-cardinality terms like "Rock" that take ~9s to compute)
 _SEARCH_CACHE_TTL = 3600
-# 2,000 answers of at most 64 KB: 128 MB at the very most.
-_SEARCH_MAX_KEYS = 2_000
-_SEARCH_MAX_VALUE_BYTES = 65_536
+# 1,000 answers of at most 32 KB: 32 MB at the very most.
+_SEARCH_MAX_KEYS = 1_000
+_SEARCH_MAX_VALUE_BYTES = 32_768
 
 # Maps entity type → (table, name_field, has_year, has_genres, has_media, has_country)
 _ENTITY_CONFIG: dict[str, tuple[str, str, bool, bool, bool, bool]] = {

@@ -29,7 +29,7 @@ _valkey: Any = None
 
 # Cache TTL for centrality and cluster results (1 hour — moderately expensive)
 # Both keys carry the caller's artist id, so these caches live under the shared key budget (gm-catalog-api-53q1).
-_ANON_CACHE_MAX_KEYS = 2_000
+_ANON_CACHE_MAX_KEYS = 1_000
 _NETWORK_CACHE_TTL = 3600
 
 

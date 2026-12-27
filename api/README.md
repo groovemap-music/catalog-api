@@ -970,7 +970,7 @@ Full-text search across all entity types using PostgreSQL, with facet counts and
 
 **Query parameters:**
 
-- `q` (required) — Search query, 3 to 500 characters (the longest title the catalog stores, and the cap mcp-server already applies). A longer value is a `422`. A search that matches nothing is not cached; the rest share a budget of 2,000 cached answers of at most 64 KB each.
+- `q` (required) — Search query, 3 to 500 characters (the longest title the catalog stores, and the cap mcp-server already applies). A longer value is a `422`. A search that matches nothing is not cached; the rest share a budget of 1,000 cached answers of at most 32 KB each.
 - `types` — Comma-separated entity types to search (default: `artist,label,master,release`)
 - `genres` — Comma-separated genre filter
 - `media` — Repeated media family or medium id to filter release results (e.g. `?media=vinyl&media=optical_cd`). Ids come from the ADR 0007 canonical media taxonomy vendored in `common.media` (`family_ids()` / `medium_ids()`); an unrecognised id returns `400` listing the unknown id(s). Family and medium ids are OR-combined with each other and AND-combined with `genres`/`year_min`/`year_max`. Only release results carry media — the filter is a no-op for artist/label/master results.

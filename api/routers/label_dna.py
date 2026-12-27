@@ -47,8 +47,8 @@ _valkey: Any = None
 
 # Valkey cache TTL for label DNA (24 hours — data changes only on import)
 # Both keys carry the caller's label id, so these caches live under the shared key budget (gm-catalog-api-53q1).
-_ANON_CACHE_MAX_KEYS = 2_000
-_ANON_CACHE_MAX_VALUE_BYTES = 65_536
+_ANON_CACHE_MAX_KEYS = 1_000
+_ANON_CACHE_MAX_VALUE_BYTES = 32_768
 _LABEL_DNA_CACHE_TTL = 86400
 
 

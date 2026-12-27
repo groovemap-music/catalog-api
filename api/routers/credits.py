@@ -129,8 +129,8 @@ async def person_profile(
 _CREDITS_PAGE_DEFAULT = 100
 _CREDITS_CACHE_MIN_TOTAL = 2000
 # The person key carries the caller's name, so the cache lives under the shared key budget (gm-catalog-api-53q1).
-_ANON_CACHE_MAX_KEYS = 2_000
-_ANON_CACHE_MAX_VALUE_BYTES = 65_536
+_ANON_CACHE_MAX_KEYS = 1_000
+_ANON_CACHE_MAX_VALUE_BYTES = 32_768
 _CREDITS_CACHE_MAX_PAGES = 20
 
 
