@@ -16,12 +16,15 @@ import hashlib
 import hmac
 import logging
 import secrets
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Any
 
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from psycopg.rows import dict_row
+
+from api.auth import session_basis_timestamp
 
 
 if TYPE_CHECKING:
@@ -71,8 +74,42 @@ def hash_token(plaintext: str) -> str:
     return hashlib.sha256(plaintext.encode("utf-8")).hexdigest()
 
 
-async def mint_token(user_id: str, name: str, scopes: list[str]) -> tuple[UUID, str]:
-    """Insert a new app_tokens row and return `(token_id, plaintext)`.
+class SessionEndedError(Exception):
+    """The session asking for a token ended before the token could be created: nothing was inserted."""
+
+
+# One statement, so a mint costs the round trip it always did. It inserts only while the account row,
+# locked FOR SHARE, is active and its password has not changed since the session was issued. A credential
+# change (password change or reset, the operator CLI, erasure, a deactivation by hand) updates that row
+# first, so the two are ordered by PostgreSQL whatever the interleaving:
+#
+# * the change updated the row first: the lock waits for its commit, the WHERE is re-checked against the
+#   committed row (READ COMMITTED re-evaluates a locking clause on the newest version), and nothing is inserted;
+# * the mint locked the row first: the change's UPDATE waits for the mint to commit, and the change's later
+#   ``REVOKE_APP_TOKENS_SQL`` (or the erasure's DELETE) sees the new token and ends it too.
+#
+# Revoking after the fact alone could not do this: a request whose session was checked before the change
+# inserted after the revoke had run, and its token, which never expires, outlived the change (gm-catalog-api-fps4).
+MINT_TOKEN_SQL = """
+WITH account AS (
+    SELECT id FROM users
+    WHERE id = %s::uuid
+      AND is_active
+      AND (password_changed_at IS NULL OR password_changed_at <= %s)
+    FOR SHARE
+)
+INSERT INTO app_tokens (user_id, name, scope, token_hash)
+SELECT id, %s, %s, %s FROM account
+RETURNING id
+"""  # noqa: S105 - SQL, not a secret
+
+
+async def mint_token(user_id: str, name: str, scopes: list[str], *, session: Mapping[str, Any]) -> tuple[UUID, str]:
+    """Insert a new app_tokens row for the session's account and return `(token_id, plaintext)`.
+
+    ``session`` is the validated JWT payload of the caller. The row is inserted only if the account is still
+    active and its password unchanged since that session was issued, checked under a lock on the account row
+    (``MINT_TOKEN_SQL``); otherwise :class:`SessionEndedError` and nothing is created.
 
     The plaintext MUST be returned to the caller exactly once — it is not recoverable
     from the database.
@@ -82,17 +119,10 @@ async def mint_token(user_id: str, name: str, scopes: list[str]) -> tuple[UUID, 
     plaintext = generate_plaintext_token()
     token_hash = hash_token(plaintext)
     async with _pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
-        await cur.execute(
-            """
-            INSERT INTO app_tokens (user_id, name, scope, token_hash)
-            VALUES (%s::uuid, %s, %s, %s)
-            RETURNING id
-            """,
-            (user_id, name, scopes, token_hash),
-        )
+        await cur.execute(MINT_TOKEN_SQL, (user_id, session_basis_timestamp(session), name, scopes, token_hash))
         row = await cur.fetchone()
     if row is None:
-        raise RuntimeError("INSERT ... RETURNING returned no row")
+        raise SessionEndedError
     return row["id"], plaintext
 
 

@@ -340,14 +340,17 @@ caller, across every store, in this order:
      a model registry exists — deleting rows does not retrain a model already trained on them.
      The row is written with `completed_at` NULL and `notes` naming the Neo4j and Valkey steps
      as still owed; it is completed only once those steps clear (see below).
-   - Delete `catalog_item_moves` (the native-id merge's ledger of the user's re-pointed copies
-     and artifacts), `observations`, `collection_snapshots`, `owned_copies`,
-     `user_collections`, `user_wantlists`, `sync_history`, `app_tokens`, and OAuth tokens, in
-     that dependency order (leaves before the rows they reference).
    - Soft-erase the `users` row in place: `email` becomes `erased+<id>@invalid.groovemap`,
      `hashed_password` a fresh unusable random hash, `is_active = false`, every TOTP column
      cleared. The row is not deleted — two foreign keys to `users` carry no cascade rule, and
      erasing in place needs no constraint change and cannot orphan an unrelated audit trail.
+     It comes before the deletions because it locks the row an app-token mint also locks: a
+     mint that got there first has committed, so the deletion below removes its token, and a
+     later one finds the account inactive and creates nothing (gm-catalog-api-fps4).
+   - Delete `catalog_item_moves` (the native-id merge's ledger of the user's re-pointed copies
+     and artifacts), `observations`, `collection_snapshots`, `owned_copies`,
+     `user_collections`, `user_wantlists`, `sync_history`, `app_tokens`, and OAuth tokens, in
+     that dependency order (leaves before the rows they reference).
 2. **Neo4j**: `DETACH DELETE` the user's node.
 3. **Valkey**: `RecommendCache.invalidate_user`, plus the snapshot user-count key and any sync
    lock/cooldown keys, then a verification scan for surviving per-user recommendation keys — an

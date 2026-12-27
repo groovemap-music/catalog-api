@@ -130,6 +130,8 @@ class _Revoker:
 
 
 USER_ID = "00000000-0000-4000-8000-000000000001"
+# password_changed_at only moves forward, so a session that names an earlier value is always outlived (gm-catalog-api-fps4).
+_MONOTONIC_STAMP = "password_changed_at = GREATEST(clock_timestamp(), password_changed_at + interval '1 microsecond')"
 
 
 @pytest.fixture
@@ -174,7 +176,7 @@ def test_add_admin_promoting_an_account_signs_out_every_session_inside_the_trans
     assert fake.statements("SET is_admin = TRUE")
     assert fake.log.index("stamp") < fake.log.index("commit"), "the marker is stamped before the commit"
     assert fake.log[fake.log.index("commit") + 1] == "stamp", "and again after it"
-    assert fake.statements("password_changed_at = NOW()")
+    assert fake.statements(_MONOTONIC_STAMP)
     assert fake.statements("UPDATE app_tokens SET revoked_at = NOW()")
     assert "promoted to operator" in capsys.readouterr().out
 
@@ -203,8 +205,9 @@ def test_reset_password_signs_out_every_session_and_revokes_every_app_token(db: 
 
     set_password = fake.log.index(next(iter(fake.statements("SET hashed_password"))))
     revoke_tokens = fake.log.index(next(iter(fake.statements("UPDATE app_tokens"))))
-    assert set_password < revoke_tokens < fake.log.index("stamp") < fake.log.index("commit")
-    assert "password_changed_at = NOW()" in fake.log[set_password]
+    locked = fake.log.index(next(iter(fake.statements("FOR UPDATE"))))
+    assert locked < set_password < revoke_tokens < fake.log.index("stamp") < fake.log.index("commit")
+    assert _MONOTONIC_STAMP in fake.log[set_password]
     assert revoker.stamped == [USER_ID, USER_ID]
 
 
@@ -272,6 +275,50 @@ def test_demote_refuses_an_account_that_is_not_an_operator(db: Any, exists: Any,
 # --------------------------------------------------------------------------- #
 # SessionRevoker: the marker the API's token check reads
 # --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("raw", ["abc", "0", "-5", "1.5"])
+def test_an_invalid_session_lifetime_is_refused_not_guessed(monkeypatch: pytest.MonkeyPatch, raw: str) -> None:
+    """It used to become 30 minutes without a word, so the marker could expire before the API's sessions (gm-catalog-api-fps4)."""
+    monkeypatch.setenv("JWT_EXPIRE_MINUTES", raw)
+    monkeypatch.setattr(admin_setup.valkey.Valkey, "from_url", MagicMock())
+
+    with pytest.raises(admin_setup.AdminSetupError, match="JWT_EXPIRE_MINUTES"):
+        admin_setup.SessionRevoker.from_env()
+
+
+def test_an_unset_session_lifetime_is_the_apis_default_said_out_loud(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    from api.admin_auth import longest_token_lifetime_seconds
+    from api.config import DEFAULT_JWT_EXPIRE_MINUTES, ApiConfig
+
+    monkeypatch.delenv("JWT_EXPIRE_MINUTES", raising=False)
+    monkeypatch.setattr(admin_setup.valkey.Valkey, "from_url", MagicMock())
+
+    revoker = admin_setup.SessionRevoker.from_env()
+
+    assert ApiConfig.jwt_expire_minutes == DEFAULT_JWT_EXPIRE_MINUTES, "the API's own default, not a second copy of it"
+    assert revoker.ttl_seconds == longest_token_lifetime_seconds(DEFAULT_JWT_EXPIRE_MINUTES)
+    out = capsys.readouterr().out
+    assert "JWT_EXPIRE_MINUTES is not set" in out
+    assert f"{DEFAULT_JWT_EXPIRE_MINUTES} minutes" in out
+
+
+def test_main_refuses_an_invalid_session_lifetime_before_touching_the_database(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], db: Any
+) -> None:
+    fake = db((USER_ID, False, True))
+    monkeypatch.setenv("JWT_EXPIRE_MINUTES", "sixty")
+    monkeypatch.setenv("ADMIN_PASSWORD", "longenoughpw")
+    monkeypatch.setattr(admin_setup, "get_secret", lambda name: "longenoughpw" if name == "ADMIN_PASSWORD" else None)
+    monkeypatch.setattr(admin_setup.valkey.Valkey, "from_url", MagicMock())
+    monkeypatch.setattr("sys.argv", ["catalog-admin-setup", "--reset-password", "user@example.com"])
+
+    with pytest.raises(SystemExit) as exited:
+        admin_setup.main()
+
+    assert exited.value.code == 1
+    assert "JWT_EXPIRE_MINUTES='sixty'" in capsys.readouterr().out
+    fake.connect.assert_not_called()
+
+
 def test_session_revoker_stamps_the_marker_the_api_reads(monkeypatch: pytest.MonkeyPatch) -> None:
     import fakeredis
 

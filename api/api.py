@@ -78,7 +78,7 @@ import api.routers.user as _user_router
 import api.syncer as _syncer
 from api import __version__
 from api.admin_auth import longest_token_lifetime_seconds
-from api.auth import b64url_encode, credential_timestamp, decrypt_oauth_token, encrypt_oauth_token, get_oauth_encryption_key
+from api.auth import CREDENTIAL_CLAIM, b64url_encode, credential_timestamp, decrypt_oauth_token, encrypt_oauth_token, get_oauth_encryption_key
 from api.config import ApiConfig
 from api.dependency_errors import install_dependency_unavailable_handler
 from api.dependency_health import STARTING, DependencyHealth, build_dependency_health, http_status_for, overall_status
@@ -212,7 +212,7 @@ class _ApiHealthHandler(HealthHandler):
         self.wfile.write(json.dumps(health_data).encode())
 
 
-def _create_access_token(user_id: str, email: str, issued_at: float | None = None) -> tuple[str, int]:
+def _create_access_token(user_id: str, email: str, issued_at: float | None = None, *, credential: int | None = None) -> tuple[str, int]:
     """Create a HS256 JWT access token. Returns (token, expires_in_seconds).
 
     ``issued_at`` lets a caller stamp the token with the moment the credential it
@@ -220,6 +220,10 @@ def _create_access_token(user_id: str, email: str, issued_at: float | None = Non
     password change committing in between must invalidate the new token, and the
     `iat <= password_changed` predicate can only see that if `iat` predates the
     change.
+
+    ``credential`` is the account's ``password_changed_at`` as the sign-in read it
+    (``api.auth.credential_version``), carried as ``api.auth.CREDENTIAL_CLAIM``: every
+    request compares it with the row it reads, so a later change ends the session.
     """
     if _config is None:
         raise RuntimeError("Service not initialized")
@@ -233,6 +237,8 @@ def _create_access_token(user_id: str, email: str, issued_at: float | None = Non
         "iat": issued_at if issued_at is not None else credential_timestamp(),
         "jti": secrets.token_hex(16),
     }
+    if credential is not None:
+        payload[CREDENTIAL_CLAIM] = credential
 
     header = b64url_encode(json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode())
     body = b64url_encode(json.dumps(payload, separators=(",", ":")).encode())

@@ -375,7 +375,7 @@ class TestScopeRegistry:
         app_tokens_module._pool = mock_pool
         token_id = UUID("11111111-1111-1111-1111-111111111111")
 
-        async def _mint(user_id: str, name: str, scopes: list[str]) -> tuple[UUID, str]:  # noqa: ARG001
+        async def _mint(user_id: str, name: str, scopes: list[str], *, session: Any) -> tuple[UUID, str]:  # noqa: ARG001
             return token_id, "dscg_PLAINTEXT_SECRET"
 
         async def _list(user_id: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:  # noqa: ARG001
@@ -397,7 +397,7 @@ class TestScopeRegistry:
         app_tokens_module._pool = mock_pool
         token_id = UUID("11111111-1111-1111-1111-111111111111")
 
-        async def _mint(user_id: str, name: str, scopes: list[str]) -> tuple[UUID, str]:  # noqa: ARG001
+        async def _mint(user_id: str, name: str, scopes: list[str], *, session: Any) -> tuple[UUID, str]:  # noqa: ARG001
             return token_id, "dscg_PLAINTEXT_SECRET"
 
         async def _list(user_id: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:  # noqa: ARG001

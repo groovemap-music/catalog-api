@@ -26,6 +26,7 @@ from api.auth import (
     REASON_CREDENTIALS_CHANGED,
     REASON_REVOKED,
     decode_token,
+    session_outlived_by_password_change,
     token_revocation_reason,
 )
 
@@ -110,21 +111,26 @@ async def validate_token(
         detail = "Challenge invalidated by password change" if kind is JwtKind.TWO_FACTOR_CHALLENGE else "Token has been revoked"
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=detail, headers={"WWW-Authenticate": "Bearer"})
     if reason == REASON_CREDENTIALS_CHANGED:
-        detail = (
-            "Challenge invalidated by password change" if kind is JwtKind.TWO_FACTOR_CHALLENGE else "Token invalidated by password change (revoked)"
-        )
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=detail, headers={"WWW-Authenticate": "Bearer"})
+        _raise_password_changed(kind)
 
     if kind is JwtKind.ACCESS:
-        await _require_active_account(str(user_id))
+        await _require_current_session(payload)
     return payload
 
 
-_SELECT_ACCOUNT_STATE = "SELECT is_active FROM users WHERE id = %s::uuid"
+_PASSWORD_CHANGED_DETAIL = "Token invalidated by password change (revoked)"  # noqa: S105 - a message, not a secret
 
 
-async def _require_active_account(user_id: str) -> None:
-    """Refuse an access token whose account is gone or no longer active.
+def _raise_password_changed(kind: JwtKind) -> None:
+    detail = "Challenge invalidated by password change" if kind is JwtKind.TWO_FACTOR_CHALLENGE else _PASSWORD_CHANGED_DETAIL
+    raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=detail, headers={"WWW-Authenticate": "Bearer"})
+
+
+_SELECT_ACCOUNT_STATE = "SELECT is_active, password_changed_at FROM users WHERE id = %s::uuid"
+
+
+async def _require_current_session(payload: dict[str, Any]) -> None:
+    """Refuse an access token whose account is gone, no longer active, or whose password changed since.
 
     The token proves who signed in and when, not that the account still stands. Erasure and
     deactivation both set ``is_active = false``; a token checked only against Valkey kept working
@@ -133,12 +139,17 @@ async def _require_active_account(user_id: str) -> None:
     moment that row commits, however the account was switched off (the erasure route, or an operator's
     ``UPDATE`` by hand) and whichever process holds the session.
 
-    Admin tokens are checked by ``require_admin`` (``is_active`` and ``is_admin``); a 2FA challenge
-    becomes an access token only through this check. A database that cannot answer is never a pass: its
-    error reaches the app's dependency-outage handler (api/dependency_errors.py), a 503.
+    The same read ends every session issued before a password change (``password_changed_at``, see
+    ``api.auth.session_outlived_by_password_change``), wherever the change came from: no marker lifetime
+    has to match this API's token lifetime, and no clock is compared with PostgreSQL's (gm-catalog-api-fps4).
+
+    Admin tokens are checked by ``require_admin`` (``is_active``, ``is_admin`` and the password); a 2FA
+    challenge becomes an access token only through this check. A database that cannot answer is never a
+    pass: its error reaches the app's dependency-outage handler (api/dependency_errors.py), a 503.
     """
     if _pool is None:
         return
+    user_id = str(payload["sub"])
     try:
         UUID(user_id)
     except ValueError as exc:
@@ -152,6 +163,8 @@ async def _require_active_account(user_id: str) -> None:
             detail="Account is not active",
             headers={"WWW-Authenticate": "Bearer"},
         )
+    if session_outlived_by_password_change(payload, row.get("password_changed_at")):
+        _raise_password_changed(JwtKind.ACCESS)
 
 
 def rate_limit_subject(token: str) -> str | None:
@@ -322,14 +335,17 @@ async def require_admin(
     if credentials is None:
         raise HTTPException(status_code=401, detail="Authentication required")
     payload = await validate_token(credentials.credentials, _jwt_secret, _valkey, kind=JwtKind.ADMIN)
-    # DB verification: confirm user exists and is_admin=True
+    # DB verification: the account exists, is active and is still an operator, and its password has not
+    # changed since this token was issued (the same read, so no extra round trip).
     if _pool is not None:
         async with _pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
             await cur.execute(
-                "SELECT is_admin FROM users WHERE id = %s AND is_active = true",
+                "SELECT is_admin, password_changed_at FROM users WHERE id = %s AND is_active = true",
                 (payload["sub"],),
             )
             row = await cur.fetchone()
         if row is None or not row["is_admin"]:
             raise HTTPException(status_code=403, detail="Admin access required")
+        if session_outlived_by_password_change(payload, row.get("password_changed_at")):
+            _raise_password_changed(JwtKind.ADMIN)
     return payload

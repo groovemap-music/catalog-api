@@ -55,6 +55,12 @@ The marker is stamped before the database commit; if Valkey cannot take it, the 
 with "nothing was changed" and the password stays as it was. The account can sign in with the new
 password straight away.
 
+The sessions end through `password_changed_at` itself: every request compares it with the session's
+token, so no session outlives the reset, however long the marker lives. The marker's lifetime comes
+from `JWT_EXPIRE_MINUTES`: run the command where the API's settings apply. A value that is not a
+whole number of minutes stops it before anything changes; when the variable is unset the command
+says so and uses the API's default (30 minutes).
+
 New passwords must contain at least 12 characters and must not be on the common-password list
 (the same rule as registration, reset and change; see `api/README.md`).
 

@@ -134,3 +134,30 @@ Evidence, 2026-12-26 (local, darwin): `valkey/valkey:9-alpine` (Valkey 9.1.3, di
 (`b92b2e2`) all 5 fail: the CLI has no reset, the immediate sign-in answers
 `401 Token invalidated by password change (revoked)`, and the erased and deactivated accounts'
 second session gets 200, 201 and 202.
+
+## A credential change is ordered against the sessions it ends (2026-12-26, gm-catalog-api-fps4)
+
+`tests/test_credential_change_ordering_real.py` runs in the same lane. It forces each interleaving
+rather than leaving it to timing. A gate holds the mint after its session check. The change is
+parked inside its own transaction (the CLI's first marker stamp, the API's pre-commit marker write,
+the erasure's soft-erase, an open `UPDATE` for deactivation). Or a separate connection holds the
+account row (`FOR NO KEY UPDATE`) while the mint and then the change queue behind it, watched
+through `pg_stat_activity`.
+
+| Scenario (test) | What it proves |
+|---|---|
+| `test_the_mint_waits_at_the_gate_until_the_change_committed` × CLI reset, change, reset, erasure, deactivation | A session checked before the change, minting after it commits: `401` and no row. A deactivated then reactivated account still has no token from it |
+| `test_the_mint_is_ordered_after_the_commit` × the same five | A mint arriving while the change holds the row waits on the lock, then creates nothing |
+| `test_the_change_waits_for_the_mint_and_ends_its_token` × CLI, erasure | A mint holding the row first gets its token (`201`); the change then revokes it (CLI) or deletes it (erasure), and the token is `401` |
+| `test_a_change_then_an_immediate_sign_in_with_the_marker_gone` × API clock 1 h behind, same, 1 h ahead | With the marker deleted, the session from before the change is `401` from `password_changed_at` alone; a sign-in right after it is `200` and works |
+| `test_a_cli_reset_whose_marker_expires_first_still_ends_user_and_operator_sessions` | A CLI reset with a one-second marker: after it expires, the user and the operator session are both `401`, and the new password signs in |
+| `test_two_changes_in_one_instant_still_move_the_credential_forward` | A password write after a `password_changed_at` that is ahead of the clock still moves it forward |
+
+Evidence, 2026-12-26 (local, darwin; the same two images as above, already present locally, nothing
+pulled): **17 passed**. Against `1c64e3d`, 15 fail: every gated and parked mint answers `201`
+with a working token, the sessions stand once the marker is gone (`200`), and the timestamp moves
+backwards. The two "mint first" cases pass there too, since an unlocked mint lands before the change
+anyway. With the new mint but the erasure's old order (soft-erase last), the erasure case fails: the
+erased account keeps the token row. No request gains a database round trip: the session check, the
+sign-in reads and the admin check read one more column of a row they already read, and the mint is
+still one statement.

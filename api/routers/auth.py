@@ -17,10 +17,12 @@ from api import login_throttle
 from api.admin_auth import longest_token_lifetime_seconds
 from api.auth import (
     _DUMMY_HASH,
+    CREDENTIAL_CLAIM,
     REVOKE_APP_TOKENS_SQL,
     SET_PASSWORD_SQL,
     create_challenge_token,
     credential_timestamp,
+    credential_version,
     decrypt_totp_secret,
     encrypt_totp_secret,
     generate_recovery_codes,
@@ -173,11 +175,14 @@ async def register(request: Request, body: RegisterRequest) -> JSONResponse:  # 
 _SIGN_IN_RACED_DETAIL = "The account's password or status changed while you were signing in; please sign in again"
 
 
-async def _issue_access_token(user_id: str, email: str, issued_at: float | None, *, address: str) -> tuple[str, int]:
+async def _issue_access_token(user_id: str, email: str, issued_at: float | None, *, address: str, credential: Any) -> tuple[str, int]:
     """Mint an access token and prove it will be accepted before handing it out.
 
     Once it will be, ``address`` is remembered as one the account signs in from (``api.login_throttle``): only
     a finished sign-in, second factor included, exempts an address from the account-wide lock.
+
+    ``credential`` is the ``password_changed_at`` the sign-in read (``api.auth.credential_version``), which the
+    token carries so that every request can tell whether the password changed since.
 
     Every request checks a token's revocation state in Valkey (``validate_token``), and refuses when it
     cannot. With Valkey unreachable, sign-in used to answer 200 with a token that every later request
@@ -192,7 +197,9 @@ async def _issue_access_token(user_id: str, email: str, issued_at: float | None,
     """
     if _config is None:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Service not ready")
-    access_token, expires_in = _create_access_token_fn(user_id, email, issued_at=issued_at)
+    access_token, expires_in = _create_access_token_fn(
+        user_id, email, issued_at=issued_at, credential=credential if isinstance(credential, int) else None
+    )
     try:
         await validate_token(access_token, _config.jwt_secret_key, _valkey)
     except HTTPException as exc:
@@ -237,7 +244,7 @@ async def login(request: Request, body: LoginRequest) -> JSONResponse:
     async with _pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
         await execute_sql(
             cur,
-            "SELECT id, email, hashed_password, is_active, totp_enabled FROM users WHERE email = %s",
+            "SELECT id, email, hashed_password, is_active, totp_enabled, password_changed_at FROM users WHERE email = %s",
             (body.email,),
         )
         user = await cur.fetchone()
@@ -282,6 +289,7 @@ async def login(request: Request, body: LoginRequest) -> JSONResponse:
             _config.jwt_secret_key,
             issued_at=credential_issued_at,
             jti=jti,
+            credential=credential_version(user.get("password_changed_at")),
         )
         # Store challenge JTI in Valkey with 5 min TTL. Without it the
         # challenge can never be verified, so a rejected write is a 503 —
@@ -296,7 +304,9 @@ async def login(request: Request, body: LoginRequest) -> JSONResponse:
             }
         )
 
-    access_token, expires_in = await _issue_access_token(str(user["id"]), user["email"], credential_issued_at, address=address)
+    access_token, expires_in = await _issue_access_token(
+        str(user["id"]), user["email"], credential_issued_at, address=address, credential=credential_version(user.get("password_changed_at"))
+    )
     logger.info("✅ User logged in", user_id=str(user["id"]))
 
     return JSONResponse(
@@ -789,7 +799,9 @@ async def twofa_verify(request: Request, body: TwoFactorVerifyModel) -> JSONResp
     # Issue access token, stamped with the CHALLENGE's iat: the credential this
     # token derives from is the password proven at login, so a password change
     # after that moment must invalidate it too.
-    access_token, expires_in = await _issue_access_token(user_id, email, payload.get("iat"), address=login_throttle.client_address(request))
+    access_token, expires_in = await _issue_access_token(
+        user_id, email, payload.get("iat"), address=login_throttle.client_address(request), credential=payload.get(CREDENTIAL_CLAIM)
+    )
     logger.info("✅ 2FA verification successful", user_id=user_id)
     return JSONResponse(
         content={
@@ -880,7 +892,9 @@ async def twofa_recovery(request: Request, body: TwoFactorRecoveryModel) -> JSON
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Challenge expired or already used")
 
     # Issue access token, stamped with the CHALLENGE's iat (see twofa_verify).
-    access_token, expires_in = await _issue_access_token(user_id, email, payload.get("iat"), address=login_throttle.client_address(request))
+    access_token, expires_in = await _issue_access_token(
+        user_id, email, payload.get("iat"), address=login_throttle.client_address(request), credential=payload.get(CREDENTIAL_CLAIM)
+    )
     logger.info("✅ 2FA recovery code used", user_id=user_id, remaining_codes=len(remaining))
 
     content: dict[str, Any] = {

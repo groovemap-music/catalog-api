@@ -99,6 +99,8 @@ class TestErasureProcedure:
             "DELETE FROM activity.impressions",
             "DELETE FROM activity.user_subjects",
             "INSERT INTO activity.erasures",
+            # Before the deletions: it locks the row an app-token mint locks (gm-catalog-api-fps4).
+            "UPDATE users",
             "DELETE FROM catalog_item_moves",
             "DELETE FROM observations",
             "DELETE FROM collection_snapshots",
@@ -108,7 +110,6 @@ class TestErasureProcedure:
             "DELETE FROM sync_history",
             "DELETE FROM app_tokens",
             "DELETE FROM oauth_tokens",
-            "UPDATE users",
         ]
         positions = [index_of(executed, fragment) for fragment in ordered]
         assert positions == sorted(positions), "the procedure runs in the decided order"

@@ -554,6 +554,21 @@ right after the change works; a sign-in that was already checking the old hash w
 committed answers `503` with `Retry-After: 1` and "please sign in again", never a claim that the
 password is wrong.
 
+The marker is the first check, not the one sessions depend on. Each access, admin and 2FA-challenge
+token carries `pwc`, the account's `password_changed_at` as its sign-in read it (microseconds since
+the epoch, 0 before any change). The `users` row that every access and admin request already reads
+also gives the current `password_changed_at`, and a token naming an earlier value is refused (`401`).
+The two values both come from PostgreSQL's clock, so the API's clock plays no part, and sessions end
+however long the marker lives. A password write only ever moves `password_changed_at` forward.
+Tokens issued before `pwc` existed fall back to `iat <= password_changed_at`.
+
+**A token cannot be minted past a change.** `POST /api/user/app-tokens` inserts in one statement that
+locks the account row (`FOR SHARE`). It creates nothing (`401`) unless the account is active and its
+password is the one the session signed in with. A password write, an erasure (which soft-erases the
+row before deleting the account's tokens) and a deactivation all update that row first, so whatever
+the interleaving, a mint either lands before the change and is revoked by it, or waits for the change
+and is refused.
+
 **An account that is no longer active holds no session.** Every access token is checked against
 its account's `users` row on each request: once `is_active` is false (account erasure, or an
 operator's update by hand) every session of the account answers `401` ("Account is not active"),
