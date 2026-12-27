@@ -11,6 +11,10 @@ outright, and bounded work produces it:
 * **Artists and labels keep the existing limit of 100**, nearest first, then most established first
   (``release_count`` DESC for a label; credit count DESC for an artist, which has no stored count), then id.
   Placeholder artists (no name: Various, Unknown Artist and the like) go to the end of the order, not out of it.
+* **Records Discogs removed are left out** (docs/removed-records.md): the walk never steps onto a removed artist,
+  label, master or release, so nothing is reached through one either. A stored hub records the import-cache state
+  it was built under and is rebuilt when that changes, so a removed or returned record is reflected after the
+  next maintained import without a restart.
   The old order among equals was arbitrary, so which 100 appeared was not stable; now it is. This favours
   well-known names over obscure ones at the same distance, by design.
 * Nothing is sampled. A start with fewer than :data:`HUB_MIN_RELEASES` releases is expanded breadth first over
@@ -33,7 +37,9 @@ from typing import Any, Final
 
 import structlog
 
+from api import import_cache
 from api.queries.helpers import run_query, run_single
+from api.queries.removed import cypher as with_removed
 from api.valkey_keys import valkey_key
 
 
@@ -73,6 +79,7 @@ async def _find_start(driver: Any, entity_type: str, entity_id: str) -> tuple[_N
         driver,
         f"""
         MATCH (n:{label} {{{key}: $entity_id}})
+        WHERE coalesce(n.removed_from_discogs, false) = false
         RETURN elementId(n) AS eid, coalesce(n.name, n.title, n.id) AS name, coalesce(n.id, n.name) AS id,
                CASE WHEN n:Genre OR n:Style OR n:Label THEN coalesce(n.release_count, 0) ELSE 0 END AS releases
         """,
@@ -97,6 +104,7 @@ UNWIND range(0, size($frontier) - 1) AS i
 WITH i, $frontier[i] AS fid
 MATCH (f) WHERE elementId(f) = fid
 MATCH (f)-[rel:{types}]-(n)
+WHERE coalesce(n.removed_from_discogs, false) = false
 WITH n, min(i * 8 + CASE type(rel) WHEN 'ALIAS_OF' THEN 0 WHEN 'BY' THEN 1 WHEN 'DERIVED_FROM' THEN 2
                                    WHEN 'IS' THEN 3 WHEN 'MEMBER_OF' THEN 4 ELSE 5 END) AS best
 RETURN elementId(n) AS eid, labels(n)[0] AS label, coalesce(n.name, n.title, n.id) AS name,
@@ -107,14 +115,14 @@ _POPULARITY_Q = """
 UNWIND $eids AS eid
 MATCH (n) WHERE elementId(n) = eid
 RETURN eid, CASE WHEN n:Label THEN coalesce(n.release_count, COUNT { (n)<-[:ON]-() }) ELSE COUNT { (n)<-[:BY]-() } END AS pop
-"""
+"""  # an order among candidates, not a count anyone sees: the degree store's, removed releases included
 
 
 async def _expand(driver: Any, frontier: list[_Node], types: str) -> list[dict[str, Any]]:
     """Neighbours of ``frontier`` (already in path order): each with ``best``, the parent index and relationship code."""
     if not frontier:
         return []
-    return await run_query(driver, _EXPAND_Q.replace("{types}", types), frontier=[n.eid for n in frontier])
+    return await run_query(driver, with_removed(_EXPAND_Q.replace("{types}", types)), frontier=[n.eid for n in frontier])
 
 
 async def _bfs(driver: Any, start: _Node, hops: int) -> list[dict[str, Any]]:
@@ -233,6 +241,7 @@ class HubResult:
     rows: list[dict[str, Any]]
     release_count: int
     built_at: float
+    state: str = ""  # the import-cache state it was built under (api.import_cache.observed_state)
 
 
 _hubs: dict[tuple[str, str], HubResult] = {}
@@ -246,17 +255,20 @@ def configure(valkey: Any = None) -> None:
 
 
 def _hub_key(entity_type: str, entity_id: str) -> str:
-    return valkey_key(f"explore-hub:v1:{entity_type}:{entity_id}")
+    # v2: hubs leave records Discogs removed out; a v1 hub still holds them.
+    return valkey_key(f"explore-hub:v2:{entity_type}:{entity_id}")
 
 
 def _encode(result: HubResult) -> str:
-    return json.dumps({"rows": result.rows, "release_count": result.release_count, "built_at": result.built_at})
+    return json.dumps({"rows": result.rows, "release_count": result.release_count, "built_at": result.built_at, "state": result.state})
 
 
 def _decode(raw: str | bytes) -> HubResult | None:
     try:
         data = json.loads(raw)
-        return HubResult(rows=list(data["rows"]), release_count=int(data["release_count"]), built_at=float(data["built_at"]))
+        return HubResult(
+            rows=list(data["rows"]), release_count=int(data["release_count"]), built_at=float(data["built_at"]), state=str(data.get("state") or "")
+        )
     except ValueError, KeyError, TypeError:
         return None
 
@@ -278,8 +290,10 @@ async def _hub_result(entity_type: str, entity_id: str) -> HubResult | None:
 
 # One label scan: Label has no index on release_count, so this reads every Label node (4.87M hits on lux, about
 # 0.4 s), plus the 15 genres and 740 styles. It runs once per loop, not per hub.
+# A label Discogs removed is not a hub: nothing starts a traversal from it (_find_start leaves it out).
 _HUBS_Q = """
 MATCH (n) WHERE (n:Genre OR n:Style OR n:Label) AND coalesce(n.release_count, 0) >= $min
+  AND coalesce(n.removed_from_discogs, false) = false
 RETURN toLower(labels(n)[0]) AS type, CASE WHEN n:Label THEN n.id ELSE n.name END AS id, n.name AS name, n.release_count AS releases
 ORDER BY releases, id
 """
@@ -287,9 +301,9 @@ ORDER BY releases, id
 # A hub's releases, and its masters (a Master carries IS and BY edges too, so the old traversal passed through
 # them): everything eligible sits one hop further, at distance 2.
 _HUB_RELEASES = {
-    "genre": "(h:Genre {name: $id})<-[:IS]-(r:Release|Master)",
-    "style": "(h:Style {name: $id})<-[:IS]-(r:Release|Master)",
-    "label": "(h:Label {id: $id})<-[:ON]-(r:Release|Master)",
+    "genre": "(h:Genre {name: $id})<-[:IS]-(r:Release|Master WHERE LIVE(r))",
+    "style": "(h:Style {name: $id})<-[:IS]-(r:Release|Master WHERE LIVE(r))",
+    "label": "(h:Label {id: $id})<-[:ON]-(r:Release|Master WHERE LIVE(r))",
 }
 _HUB_GENRE_STYLE_Q = """
 MATCH {releases}-[:IS]->(o)
@@ -300,6 +314,7 @@ RETURN labels(o)[0] AS label, o.name AS id, o.name AS name, min(r.title) AS witn
 # most credits of anyone, so they go to the end of the order instead of leading it.
 _HUB_ARTIST_Q = """
 MATCH {releases}-[:BY]->(o:Artist)
+WHERE LIVE(o)
 WITH DISTINCT o
 WITH o, o.name IS NULL AS placeholder, COUNT { (o)<-[:BY]-() } AS pop
 ORDER BY placeholder, pop DESC, o.id
@@ -308,7 +323,7 @@ RETURN 'Artist' AS label, o.id AS id, o.name AS name, pop, placeholder
 """
 _HUB_LABEL_Q = """
 MATCH {releases}-[:ON]->(o:Label)
-WHERE o <> h
+WHERE o <> h AND LIVE(o)
 WITH DISTINCT o
 WITH o, coalesce(o.release_count, 0) AS pop
 ORDER BY pop DESC, o.id
@@ -327,7 +342,7 @@ RETURN oid AS id, min(r.title) AS witness
 
 _STAGES = ("genres_styles", "artists", "labels")
 # Completed stages of a hub that is still being built: a retry after a failed stage reruns only that stage.
-_stages: dict[tuple[str, str], dict[str, tuple[int, list[dict[str, Any]]]]] = {}
+_stages: dict[tuple[str, str], dict[str, tuple[tuple[int, str], list[dict[str, Any]]]]] = {}
 # Per hub: consecutive failures and the earliest time to try again (1 h, doubling, 24 h at most), so one hub that
 # cannot finish does not keep re-running its heavy scans every loop.
 _failures: dict[tuple[str, str], tuple[int, float]] = {}
@@ -338,7 +353,7 @@ HUB_LOCK_SECONDS: Final = 1500
 
 
 def _lock_key(entity_type: str, entity_id: str) -> str:
-    return valkey_key(f"explore-hub:v1:lock:{entity_type}:{entity_id}")
+    return valkey_key(f"explore-hub:v2:lock:{entity_type}:{entity_id}")
 
 
 _lock_tokens: dict[tuple[str, str], str] = {}
@@ -377,11 +392,14 @@ async def _release_lock(entity_type: str, entity_id: str) -> None:
 async def _run_stage(key: tuple[str, str], release_count: int, stage: str, scan: Any) -> list[dict[str, Any]]:
     done = _stages.setdefault(key, {})
     held = done.get(stage)
-    if held is not None and held[0] == release_count:
+    # A completed stage is reused only under the same release count and import-cache state: one scanned before an import
+    # marked or unmarked removed records would carry them into the rebuilt hub.
+    version = (release_count, import_cache.observed_state() or "")
+    if held is not None and held[0] == version:
         return list(held[1])
     started = time.monotonic()
     rows: list[dict[str, Any]] = await scan()
-    done[stage] = (release_count, rows)
+    done[stage] = (version, rows)
     logger.info("🌳 Explore hub stage done", hub=f"{key[0]}:{key[1]}", stage=stage, seconds=round(time.monotonic() - started, 1))
     return rows
 
@@ -393,7 +411,7 @@ async def _build_hub(driver: Any, entity_type: str, entity_id: str, name: str, r
     patt = _HUB_RELEASES[entity_type]
 
     def cypher(template: str) -> str:
-        return template.replace("{releases}", patt).replace("{{", "{").replace("}}", "}")
+        return with_removed(template.replace("{releases}", patt).replace("{{", "{").replace("}}", "}"))
 
     async def scan(template: str) -> list[dict[str, Any]]:
         return await run_query(driver, cypher(template), timeout=HUB_QUERY_TIMEOUT_SECONDS, **scope)
@@ -424,7 +442,7 @@ async def _build_hub(driver: Any, entity_type: str, entity_id: str, name: str, r
         }
         for r in sorted(gs, key=lambda r: (r["label"], r["name"])) + al
     ]
-    return HubResult(rows=rows, release_count=release_count, built_at=time.time())
+    return HubResult(rows=rows, release_count=release_count, built_at=time.time(), state=import_cache.observed_state() or "")
 
 
 async def refresh_hubs(driver: Any, *, max_age: float = 7 * 86400, pause: float = 0.0) -> tuple[int, int]:
@@ -439,10 +457,18 @@ async def refresh_hubs(driver: Any, *, max_age: float = 7 * 86400, pause: float 
     except Exception as exc:
         logger.error("❌ Explore hub list failed", error_type=type(exc).__name__, alert="explore_hub_refresh_failed")
         return 0, 1
+    state = import_cache.observed_state() or ""
+
+    def current(result: HubResult | None) -> bool:
+        # The release count and the import-cache state it was built under both still hold, and it is not too old.
+        if result is None or result.release_count != hub["releases"] or time.time() - result.built_at >= max_age:
+            return False
+        return not state or result.state == state
+
     for hub in hubs:
         key = (hub["type"], str(hub["id"]))
         held = await _hub_result(*key)
-        if held is not None and held.release_count == hub["releases"] and time.time() - held.built_at < max_age:
+        if current(held):
             continue
         failures, retry_at = _failures.get(key, (0, 0.0))
         if time.time() < retry_at:
@@ -451,9 +477,9 @@ async def refresh_hubs(driver: Any, *, max_age: float = 7 * 86400, pause: float 
             continue  # another replica is building it
         try:
             # It may have been stored by another replica between the read above and taking the lock.
-            _hubs.pop(key, None) if held is not None and held.release_count != hub["releases"] else None
+            _hubs.pop(key, None) if held is not None and not current(held) else None
             fresh = await _hub_result(*key)
-            if fresh is not None and fresh.release_count == hub["releases"] and time.time() - fresh.built_at < max_age:
+            if current(fresh):
                 continue
             # A path starts at the hub's name; a nameless label (1818) falls back to its id.
             result = await _build_hub(driver, key[0], key[1], str(hub.get("name") or key[1]), int(hub["releases"]))

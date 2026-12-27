@@ -61,13 +61,14 @@ URL = "/api/expand?node_id=Rock&type=genre&category=releases"
 
 
 def test_second_request_is_served_from_the_cache_with_an_identical_body(test_client: TestClient, valkey: FakeValkey) -> None:  # noqa: ARG001
-    query, count, a, b = _dispatch([{"id": "r1", "name": "x"}], 5000)
+    rows = [{"id": f"r{i}", "name": "x"} for i in range(51)]  # one row past the page: there is a next page
+    query, count, a, b = _dispatch(rows, 5000)
     with a, b:
         first = test_client.get(URL)
         second = test_client.get(URL)
     assert first.status_code == second.status_code == 200
     assert first.json() == second.json()
-    assert first.json() == {"children": [{"id": "r1", "name": "x"}], "total": 5000, "offset": 0, "limit": 50, "has_more": True}
+    assert first.json() == {"children": rows[:50], "total": 5000, "offset": 0, "limit": 50, "has_more": True}
     assert query.await_count == count.await_count == 1
 
 

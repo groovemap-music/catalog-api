@@ -73,6 +73,15 @@ A signed-in caller's release nodes also carry ``owned_copy_ids``, every physical
 sync minted for the release, earliest acquired first and empty when there is none. They come
 from the caller's own read and never from the catalog, so they are absent for an anonymous
 caller and never enter the catalog cache.
+
+Records Discogs removed
+-----------------------
+
+The catalog keeps the root's releases Discogs removed, flagged, because it is shared by every
+caller. The ladder leaves a removed release out unless the caller owns or wants it: then it
+stays where it was, marked ``removed_from_discogs`` with its ``removed_in_dump``, so a
+collector's own record never vanishes from the view without explanation. An anonymous
+caller never sees one. Every release node carries both fields (docs/removed-records.md).
 """
 
 from __future__ import annotations
@@ -175,6 +184,8 @@ class Release:
     credit: Credit = ()
     provider: Provider = "discogs"
     title: str | None = None
+    removed: bool = False
+    removed_in_dump: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -185,6 +196,8 @@ class Catalog:
     root_name: str | None
     releases: tuple[Release, ...]
     master_years: Mapping[str, int | None]
+    root_removed: bool = False
+    root_removed_in_dump: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -228,22 +241,26 @@ def decade(year: int | None) -> str:
 
 # Bumped whenever the cached form of a Catalog changes, so an entry written by an older
 # build reads as a miss instead of as a wrong ladder.
-CATALOG_FORMAT: Final = 1
+# 2: releases and the root carry whether Discogs removed them; a format-1 entry does not, so it is a miss.
+CATALOG_FORMAT: Final = 2
 
 
 def encode_catalog(catalog: Catalog) -> str:
     """The cached form of a catalog: compact JSON with each distinct credit stored once.
 
     A release row is ``[id, master_id, year, credit_index]``, plus ``provider`` and
-    ``title`` for a MusicBrainz-only release. Most of a root's releases share a handful of
+    ``title`` for a MusicBrainz-only release, and ``removed_in_dump`` (or ``""``) after those for
+    a release Discogs removed. Most of a root's releases share a handful of
     credits, so the credit table keeps a 134,051-release root to a few megabytes.
     """
     credits: dict[Credit, int] = {}
     rows: list[list[Any]] = []
     for release in catalog.releases:
         row: list[Any] = [release.id, release.master_id, release.year, credits.setdefault(release.credit, len(credits))]
-        if release.provider != "discogs" or release.title is not None:
+        if release.provider != "discogs" or release.title is not None or release.removed:
             row += [release.provider, release.title]
+        if release.removed:
+            row.append(release.removed_in_dump or "")
         rows.append(row)
     return json.dumps(
         {
@@ -253,6 +270,8 @@ def encode_catalog(catalog: Catalog) -> str:
             "credits": [list(credit) for credit in credits],
             "releases": rows,
             "master_years": dict(catalog.master_years),
+            "root_removed": catalog.root_removed,
+            "root_removed_in_dump": catalog.root_removed_in_dump,
         },
         separators=(",", ":"),
     )
@@ -265,10 +284,23 @@ def decode_catalog(text: str | bytes) -> Catalog | None:
         if data["format"] != CATALOG_FORMAT:
             return None
         credits = [tuple(credit) for credit in data["credits"]]
-        releases = tuple(Release(row[0], row[1], row[2], credits[row[3]], *row[4:]) for row in data["releases"])
-        return Catalog(data["root_id"], data["root_name"], releases, data["master_years"])
+        releases = tuple(_decode_release(row, credits) for row in data["releases"])
+        return Catalog(
+            data["root_id"],
+            data["root_name"],
+            releases,
+            data["master_years"],
+            bool(data["root_removed"]),
+            data["root_removed_in_dump"],
+        )
     except ValueError, TypeError, KeyError, IndexError:
         return None
+
+
+def _decode_release(row: list[Any], credits: list[Credit]) -> Release:
+    if len(row) > 6:
+        return Release(row[0], row[1], row[2], credits[row[3]], row[4], row[5], True, row[6] or None)
+    return Release(row[0], row[1], row[2], credits[row[3]], *row[4:])
 
 
 @dataclass(frozen=True, slots=True)
@@ -372,7 +404,9 @@ class _Ladder:
         self.catalog = catalog
         self.root: Credit = (catalog.root_id,)
         self.signed_in = marks is not None
-        discogs = [r for r in catalog.releases if r.provider == "discogs"]
+        # A release Discogs removed stays on the ladder only as the caller's own: owned or wanted.
+        kept = [r for r in catalog.releases if not r.removed or (marks is not None and marks.get(r.id, Mark()).state != "none")]
+        discogs = [r for r in kept if r.provider == "discogs"]
 
         # A master hangs under the credit of its original: the earliest dated Discogs release.
         by_master: dict[str, list[Release]] = defaultdict(list)
@@ -387,7 +421,7 @@ class _Ladder:
             master_credit[master_id] = original.credit
 
         items: list[_Item] = []
-        for release in catalog.releases:
+        for release in kept:
             own_master_year = catalog.master_years.get(release.master_id) if release.master_id else None
             if release.year is not None:
                 year, source = release.year, "release"
@@ -713,6 +747,8 @@ class _Ladder:
             "year": item.year,
             "year_source": item.year_source,
             "undated": item.year is None,
+            "removed_from_discogs": item.release.removed,
+            "removed_in_dump": item.release.removed_in_dump if item.release.removed else None,
         }
         if self.signed_in:
             node["state"] = item.state
@@ -811,7 +847,13 @@ class _Ladder:
 
         musicbrainz = sum(1 for item in self.items if item.release.provider == "musicbrainz")
         payload: dict[str, Any] = {
-            "root": {"type": "artist", "id": self.catalog.root_id, "name": self.catalog.root_name},
+            "root": {
+                "type": "artist",
+                "id": self.catalog.root_id,
+                "name": self.catalog.root_name,
+                "removed_from_discogs": self.catalog.root_removed,
+                "removed_in_dump": self.catalog.root_removed_in_dump if self.catalog.root_removed else None,
+            },
             "budget": budget.as_dict(),
             "focus": None,
             "signed_in": self.signed_in,

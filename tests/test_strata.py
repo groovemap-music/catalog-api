@@ -793,3 +793,71 @@ class TestCachedForm:
     )
     def test_an_unreadable_entry_is_none(self, text: str) -> None:
         assert decode_catalog(text) is None
+
+
+class TestRemovedFromDiscogs:
+    """A release Discogs removed is drawn only as the caller's own, marked; the shared catalog keeps it flagged."""
+
+    def _catalog(self) -> Catalog:
+        return Catalog(
+            ROOT,
+            "Root",
+            (
+                Release("10", "500", 1971, (ROOT,)),
+                Release("11", "500", 1990, (ROOT,), removed=True, removed_in_dump="20260901"),
+                Release("12", None, 1980, (ROOT,), removed=True, removed_in_dump="20260901"),
+                Release("13", None, 1981, (ROOT,)),
+            ),
+            {"500": 1971},
+        )
+
+    @staticmethod
+    def _releases(payload: dict[str, Any]) -> dict[str, dict[str, Any]]:
+        return {node["release_id"]: node for node in payload["planes"][2]["nodes"]}
+
+    def test_an_anonymous_caller_never_sees_one(self) -> None:
+        payload = build_strata(self._catalog())
+        assert set(self._releases(payload)) == {"10", "13"}
+        assert payload["totals"]["releases"] == 2
+        assert all(node["removed_from_discogs"] is False and node["removed_in_dump"] is None for node in self._releases(payload).values())
+
+    def test_a_signed_in_caller_without_it_does_not_see_it(self) -> None:
+        payload = build_strata(self._catalog(), marks={"10": Mark(owned=True)})
+        assert set(self._releases(payload)) == {"10", "13"}
+
+    @pytest.mark.parametrize("mark", [Mark(owned=True, owned_at="2020-01-01"), Mark(wanted=True), Mark(owned=True, wanted=True)])
+    def test_the_callers_own_stays_and_is_marked(self, mark: Mark) -> None:
+        payload = build_strata(self._catalog(), marks={"11": mark, "12": mark})
+        releases = self._releases(payload)
+        assert set(releases) == {"10", "11", "12", "13"}
+        for kept in ("11", "12"):
+            assert releases[kept]["removed_from_discogs"] is True
+            assert releases[kept]["removed_in_dump"] == "20260901"
+            assert releases[kept]["state"] == mark.state
+        assert payload["totals"]["releases"] == 4
+        assert_invariants(payload, DEFAULT_BUDGET)
+
+    def test_a_removed_root_is_drawn_and_marked(self) -> None:
+        base = self._catalog()
+        catalog = Catalog(base.root_id, base.root_name, base.releases, base.master_years, True, "20260901")
+        assert build_strata(catalog)["root"] == {
+            "type": "artist",
+            "id": ROOT,
+            "name": "Root",
+            "removed_from_discogs": True,
+            "removed_in_dump": "20260901",
+        }
+
+    def test_the_flags_survive_the_cache(self) -> None:
+        base = self._catalog()
+        catalog = Catalog(base.root_id, base.root_name, base.releases, base.master_years, True, "20260901")
+        decoded = decode_catalog(encode_catalog(catalog))
+        assert decoded == catalog
+        marks = {"11": Mark(owned=True)}
+        assert build_strata(decoded, marks=marks) == build_strata(catalog, marks=marks)
+
+    def test_a_format_1_entry_is_a_miss(self) -> None:
+        # Written before releases carried the flag: read as live, it would show a removed release to everyone.
+        stored = json.loads(encode_catalog(self._catalog()))
+        stored["format"] = 1
+        assert decode_catalog(json.dumps(stored)) is None

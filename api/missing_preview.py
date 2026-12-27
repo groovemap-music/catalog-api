@@ -12,6 +12,7 @@ from psycopg.rows import dict_row
 
 from api.pursuit_scope import AuthorizedCollection, CatalogSnapshot, IdentityState, PursuitScope, ReleaseFact, TargetKind, preview_scope
 from api.queries.helpers import run_query
+from api.queries.removed import cypher as with_removed
 
 
 READ_SECONDS = 5.0
@@ -66,17 +67,19 @@ class MissingSource:
 
     async def catalog(self, kind: TargetKind, target: str, limit: int) -> list[dict[str, Any]]:
         label, relation = ("Artist", "BY") if kind is TargetKind.ARTIST else ("Label", "ON")
-        # Static, enum-selected identifiers; all request values remain parameters.
-        query = f"""
+        # Static, enum-selected identifiers; all request values remain parameters. A release Discogs removed is never
+        # missing, and a removed co-credit is not a credit (docs/removed-records.md).
+        query = with_removed(f"""
         MATCH (target:{label} {{id: $target}})<-[:{relation}]-(r:Release)
+        WHERE LIVE(r)
         WITH DISTINCT r ORDER BY r.id LIMIT $limit
         CALL (r) {{
-          MATCH (r)-[:{relation}]->(credit:{label}) WHERE credit.id <> $target
+          MATCH (r)-[:{relation}]->(credit:{label}) WHERE credit.id <> $target AND LIVE(credit)
           WITH DISTINCT credit.id AS other ORDER BY other LIMIT 1
           RETURN head(collect(other)) AS credit_id
         }}
         RETURN r.id AS id, [$target] + collect(credit_id) AS credits ORDER BY id
-        """
+        """)
         return await run_query(self.driver, query, target=target, limit=limit, timeout=READ_SECONDS)
 
     async def aliases(self, keys: list[tuple[str, str]]) -> list[dict[str, Any]]:

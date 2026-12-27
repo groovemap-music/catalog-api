@@ -64,7 +64,7 @@ def test_anonymous_callers_get_the_three_planes_and_no_collector_state(test_clie
 
     assert response.status_code == 200
     payload = response.json()
-    assert payload["root"] == {"type": "artist", "id": "1", "name": "Root"}
+    assert payload["root"] == {"type": "artist", "id": "1", "name": "Root", "removed_from_discogs": False, "removed_in_dump": None}
     assert payload["budget"] == {"credits": 3, "masters": 12, "releases": 16}
     assert [plane["kind"] for plane in payload["planes"]] == ["credit", "master", "release"]
     assert payload["signed_in"] is False
@@ -82,7 +82,8 @@ def test_anonymous_callers_get_the_three_planes_and_no_collector_state(test_clie
     assert by_id["r:13"]["undated"] is True
 
     catalog_call = reads["get_strata_catalog"].await_args
-    assert catalog_call.args[2:] == ("1", "Root")
+    assert catalog_call.args[2:4] == ("1", "Root")
+    assert catalog_call.args[4]["name"] == "Root"  # the root row, whose removal marks the catalog carries
     labels_call = reads["get_strata_labels"].await_args
     assert sorted(labels_call.args[1]) == ["10", "11", "12", "13"]
     assert reads["get_shared_personnel"].await_args.kwargs == {"limit": 8}

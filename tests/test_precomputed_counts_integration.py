@@ -75,6 +75,8 @@ _L2_LIVE: dict[str, Any] = {
     "peak_decade": None,
     "longevity_rank": None,
     "longevity_rank_of": None,
+    "removed_from_discogs": False,  # additive; docs/removed-records.md
+    "removed_in_dump": None,
 }
 _L2_DATED: dict[str, Any] = {**_L2_LIVE, "first_year": 1980, "last_year": 1990, "years_active": 11, "total_releases": 2, "peak_decade": 1980}
 _STORED_LABEL = (

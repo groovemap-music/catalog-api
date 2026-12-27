@@ -3,6 +3,11 @@
 Finds releases that a user does NOT own for a given label, artist, or master,
 enabling "Complete My Collection" functionality.
 
+Records Discogs removed (docs/removed-records.md) are never a gap: a list of what to look for leaves them out. A removed
+release the user owns still counts as owned, and the summary's ``total`` is the live releases plus the owned ones, so
+``missing = total - owned`` is exactly the length of the unfiltered gap list. Metadata lookups by id answer for a removed
+artist, label or master too, marked with ``removed_from_discogs`` and ``removed_in_dump``.
+
 Graph model used:
   (User)-[:COLLECTED]->(Release)-[:BY]->(Artist)
   (User)-[:COLLECTED]->(Release)-[:ON]->(Label)
@@ -20,6 +25,7 @@ from common import AsyncResilientNeo4jDriver
 
 from api.identity import native_ids_for
 from api.queries.helpers import run_count, run_query
+from api.queries.removed import cypher as with_removed
 
 
 async def attach_gap_identity(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -72,10 +78,10 @@ async def get_label_gaps(
 ) -> tuple[list[dict[str, Any]], int]:
     """Get releases on a label that the user does not own."""
     extra = _build_filters(exclude_wantlist, families, mediums)
-    cypher = f"""
+    cypher = with_removed(f"""
     MATCH (u:User {{id: $user_id}})
     MATCH (l:Label {{id: $label_id}})<-[:ON]-(r:Release)
-    WHERE NOT (u)-[:COLLECTED]->(r)
+    WHERE NOT (u)-[:COLLECTED]->(r) AND LIVE(r)
     {extra}
     WITH DISTINCT u, r
     ORDER BY r.year DESC, r.title, r.id
@@ -90,14 +96,14 @@ async def get_label_gaps(
     RETURN r.id AS id, r.title AS title, r.year AS year,
            r.formats AS formats, artist_name AS artist, genres, on_wantlist
     ORDER BY r.year DESC, r.title, r.id
-    """
-    count_cypher = f"""
+    """)
+    count_cypher = with_removed(f"""
     MATCH (u:User {{id: $user_id}})
     MATCH (l:Label {{id: $label_id}})<-[:ON]-(r:Release)
-    WHERE NOT (u)-[:COLLECTED]->(r)
+    WHERE NOT (u)-[:COLLECTED]->(r) AND LIVE(r)
     {extra}
     RETURN count(r) AS total
-    """
+    """)
     params: dict[str, Any] = {"user_id": user_id, "label_id": label_id, "limit": limit, "offset": offset}
     if families:
         params["families"] = families
@@ -113,13 +119,14 @@ async def get_label_gap_summary(
     label_id: str,
 ) -> dict[str, Any]:
     """Get summary counts for a label: total releases, owned, missing."""
-    cypher = """
-    MATCH (l:Label {id: $label_id})<-[:ON]-(r:Release)
-    WITH l, count(DISTINCT r) AS total_releases
+    cypher = with_removed("""
+    MATCH (l:Label {id: $label_id})
+    OPTIONAL MATCH (l)<-[:ON]-(r:Release) WHERE LIVE(r)
+    WITH l, count(DISTINCT r) AS live_releases
     OPTIONAL MATCH (u:User {id: $user_id})-[:COLLECTED]->(c:Release)-[:ON]->(l)
-    WITH total_releases, count(DISTINCT c) AS owned
-    RETURN total_releases AS total, owned, total_releases - owned AS missing
-    """
+    WITH live_releases, count(DISTINCT c) AS owned, count(DISTINCT CASE WHEN REMOVED(c) THEN c END) AS owned_removed
+    RETURN live_releases + owned_removed AS total, owned, live_releases + owned_removed - owned AS missing
+    """)
     rows = await run_query(driver, cypher, user_id=user_id, label_id=label_id)
     if rows:
         return {"total": rows[0]["total"], "owned": rows[0]["owned"], "missing": rows[0]["missing"]}
@@ -131,7 +138,7 @@ async def get_label_metadata(
     label_id: str,
 ) -> dict[str, Any] | None:
     """Get label name and ID."""
-    rows = await run_query(driver, "MATCH (l:Label {id: $label_id}) RETURN l.id AS id, l.name AS name", label_id=label_id)
+    rows = await run_query(driver, with_removed("MATCH (l:Label {id: $label_id}) RETURN l.id AS id, l.name AS name, MARKS(l)"), label_id=label_id)
     return rows[0] if rows else None
 
 
@@ -147,10 +154,10 @@ async def get_artist_gaps(
 ) -> tuple[list[dict[str, Any]], int]:
     """Get releases by an artist that the user does not own."""
     extra = _build_filters(exclude_wantlist, families, mediums)
-    cypher = f"""
+    cypher = with_removed(f"""
     MATCH (u:User {{id: $user_id}})
     MATCH (a:Artist {{id: $artist_id}})<-[:BY]-(r:Release)
-    WHERE NOT (u)-[:COLLECTED]->(r)
+    WHERE NOT (u)-[:COLLECTED]->(r) AND LIVE(r)
     {extra}
     WITH DISTINCT u, r
     ORDER BY r.year DESC, r.title, r.id
@@ -165,14 +172,14 @@ async def get_artist_gaps(
     RETURN r.id AS id, r.title AS title, r.year AS year,
            r.formats AS formats, label_name AS label, genres, on_wantlist
     ORDER BY r.year DESC, r.title, r.id
-    """
-    count_cypher = f"""
+    """)
+    count_cypher = with_removed(f"""
     MATCH (u:User {{id: $user_id}})
     MATCH (a:Artist {{id: $artist_id}})<-[:BY]-(r:Release)
-    WHERE NOT (u)-[:COLLECTED]->(r)
+    WHERE NOT (u)-[:COLLECTED]->(r) AND LIVE(r)
     {extra}
     RETURN count(r) AS total
-    """
+    """)
     params: dict[str, Any] = {"user_id": user_id, "artist_id": artist_id, "limit": limit, "offset": offset}
     if families:
         params["families"] = families
@@ -188,13 +195,14 @@ async def get_artist_gap_summary(
     artist_id: str,
 ) -> dict[str, Any]:
     """Get summary counts for an artist: total releases, owned, missing."""
-    cypher = """
-    MATCH (a:Artist {id: $artist_id})<-[:BY]-(r:Release)
-    WITH a, count(DISTINCT r) AS total_releases
+    cypher = with_removed("""
+    MATCH (a:Artist {id: $artist_id})
+    OPTIONAL MATCH (a)<-[:BY]-(r:Release) WHERE LIVE(r)
+    WITH a, count(DISTINCT r) AS live_releases
     OPTIONAL MATCH (u:User {id: $user_id})-[:COLLECTED]->(c:Release)-[:BY]->(a)
-    WITH total_releases, count(DISTINCT c) AS owned
-    RETURN total_releases AS total, owned, total_releases - owned AS missing
-    """
+    WITH live_releases, count(DISTINCT c) AS owned, count(DISTINCT CASE WHEN REMOVED(c) THEN c END) AS owned_removed
+    RETURN live_releases + owned_removed AS total, owned, live_releases + owned_removed - owned AS missing
+    """)
     rows = await run_query(driver, cypher, user_id=user_id, artist_id=artist_id)
     if rows:
         return {"total": rows[0]["total"], "owned": rows[0]["owned"], "missing": rows[0]["missing"]}
@@ -206,7 +214,7 @@ async def get_artist_metadata(
     artist_id: str,
 ) -> dict[str, Any] | None:
     """Get artist name and ID."""
-    rows = await run_query(driver, "MATCH (a:Artist {id: $artist_id}) RETURN a.id AS id, a.name AS name", artist_id=artist_id)
+    rows = await run_query(driver, with_removed("MATCH (a:Artist {id: $artist_id}) RETURN a.id AS id, a.name AS name, MARKS(a)"), artist_id=artist_id)
     return rows[0] if rows else None
 
 
@@ -222,10 +230,10 @@ async def get_master_gaps(
 ) -> tuple[list[dict[str, Any]], int]:
     """Get editions of a master release that the user does not own."""
     extra = _build_filters(exclude_wantlist, families, mediums)
-    cypher = f"""
+    cypher = with_removed(f"""
     MATCH (u:User {{id: $user_id}})
     MATCH (m:Master {{id: $master_id}})<-[:DERIVED_FROM]-(r:Release)
-    WHERE NOT (u)-[:COLLECTED]->(r)
+    WHERE NOT (u)-[:COLLECTED]->(r) AND LIVE(r)
     {extra}
     WITH DISTINCT u, r
     ORDER BY r.year DESC, r.title, r.id
@@ -243,14 +251,14 @@ async def get_master_gaps(
            r.formats AS formats, artist_name AS artist, label_name AS label,
            genres, on_wantlist
     ORDER BY r.year DESC, r.title, r.id
-    """
-    count_cypher = f"""
+    """)
+    count_cypher = with_removed(f"""
     MATCH (u:User {{id: $user_id}})
     MATCH (m:Master {{id: $master_id}})<-[:DERIVED_FROM]-(r:Release)
-    WHERE NOT (u)-[:COLLECTED]->(r)
+    WHERE NOT (u)-[:COLLECTED]->(r) AND LIVE(r)
     {extra}
     RETURN count(r) AS total
-    """
+    """)
     params: dict[str, Any] = {"user_id": user_id, "master_id": master_id, "limit": limit, "offset": offset}
     if families:
         params["families"] = families
@@ -266,13 +274,14 @@ async def get_master_gap_summary(
     master_id: str,
 ) -> dict[str, Any]:
     """Get summary counts for a master: total editions, owned, missing."""
-    cypher = """
-    MATCH (m:Master {id: $master_id})<-[:DERIVED_FROM]-(r:Release)
-    WITH m, count(DISTINCT r) AS total_releases
+    cypher = with_removed("""
+    MATCH (m:Master {id: $master_id})
+    OPTIONAL MATCH (m)<-[:DERIVED_FROM]-(r:Release) WHERE LIVE(r)
+    WITH m, count(DISTINCT r) AS live_releases
     OPTIONAL MATCH (u:User {id: $user_id})-[:COLLECTED]->(c:Release)-[:DERIVED_FROM]->(m)
-    WITH total_releases, count(DISTINCT c) AS owned
-    RETURN total_releases AS total, owned, total_releases - owned AS missing
-    """
+    WITH live_releases, count(DISTINCT c) AS owned, count(DISTINCT CASE WHEN REMOVED(c) THEN c END) AS owned_removed
+    RETURN live_releases + owned_removed AS total, owned, live_releases + owned_removed - owned AS missing
+    """)
     rows = await run_query(driver, cypher, user_id=user_id, master_id=master_id)
     if rows:
         return {"total": rows[0]["total"], "owned": rows[0]["owned"], "missing": rows[0]["missing"]}
@@ -284,5 +293,7 @@ async def get_master_metadata(
     master_id: str,
 ) -> dict[str, Any] | None:
     """Get master title and ID."""
-    rows = await run_query(driver, "MATCH (m:Master {id: $master_id}) RETURN m.id AS id, m.title AS name", master_id=master_id)
+    rows = await run_query(
+        driver, with_removed("MATCH (m:Master {id: $master_id}) RETURN m.id AS id, m.title AS name, MARKS(m)"), master_id=master_id
+    )
     return rows[0] if rows else None

@@ -50,7 +50,37 @@ MAINTENANCE_WAIT_ALERT_SECONDS: Final = 2 * 3600
 # which the same pattern covers, so the index is reset with the pages it counts.
 # enrichment:status is the cached /api/enrichment/status coverage (api/routers/musicbrainz.py): its Postgres and Neo4j counts
 # move with an import too, so it is dropped with the rest rather than served stale for its TTL.
-_INVALIDATED_FAMILIES: Final = ("explore:*", "trends:*", "expand:*", "enrichment:status")
+# The 24 h caches that change only with an import are dropped with them: removed_from_discogs marks are set (and a record
+# that returns is unmarked) during the import and its maintenance pass, so a cache that outlived the pass would keep
+# showing a removed record, or keep hiding a returned one, for up to a day (docs/removed-records.md). The personal
+# recommendation and fit pages (recommend:explore:*, an hour or ten minutes) and the NLQ answers (nlq:*, which quote graph
+# reads; the nlq-budget counters do not match) go too, for the same reason.
+_INVALIDATED_FAMILIES: Final = (
+    "explore:*",
+    "trends:*",
+    "expand:*",
+    "enrichment:status",
+    "credits:*",
+    "label-dna:*",
+    "label-similar:*",
+    "recommend:similar:*",
+    "network:*",
+    "recommend:explore:*",
+    "nlq:*",
+)
+# The rules graph reads apply, part of the marker state. Changing them (as leaving removed records out did) is a new state
+# like a new import, so the first poll after a deploy drops caches filled under the old rules.
+READ_RULES_VERSION: Final = "removed-1"
+# The marker state this process last saw. In-process and background-built results (autocomplete, Explore hubs, the genre tree)
+# compare against it, so every replica refreshes them after an import or a rules change, without a restart.
+_observed_state: str | None = None
+
+
+def observed_state() -> str | None:
+    """The import-cache state this process last saw, or ``None`` before the watcher has seen one."""
+    return _observed_state
+
+
 # Each budgeted cache keeps its live-key index at <prefix>budget:<cache>:index (api/cache_budget.py). It lives outside the
 # families above, so it is deleted by name: left behind, a full budget stays full for up to 24 h after the pages it counts
 # are gone, and every new write is refused.
@@ -163,6 +193,7 @@ async def check_import_cache(pool: Any, valkey: Any, driver: Any) -> bool:
     loading does nothing and leaves the marker alone, so the next poll after the graph finishes
     invalidates. That re-invalidation is what keeps caches from refilling from a half-loaded graph.
     """
+    global _observed_state
     version = await latest_discogs_version(pool)
     if version is None:
         return False
@@ -177,14 +208,17 @@ async def check_import_cache(pool: Any, valkey: Any, driver: Any) -> bool:
     await valkey.delete(_WAIT_KEY)
     # stats_version (the artist and label sweeps) arrives after maintained_at on the same node; its arrival is a new state.
     state = version if stats_version is None else f"{version}:{stats_version}"
+    state = f"{state}|{READ_RULES_VERSION}"
     stored = await valkey.get(_MARKER_KEY)
     stored_text = stored.decode() if isinstance(stored, bytes) else stored
     if stored_text == state:
+        _observed_state = state
         return False
     if stored_text is not None:
         deleted = await invalidate_explore_and_trends(valkey)
         logger.info("🧹 Import completed; Explore and trends caches invalidated", version=version, state=state, deleted=deleted)
     await valkey.set(_MARKER_KEY, state)
+    _observed_state = state
     return stored_text is not None
 
 

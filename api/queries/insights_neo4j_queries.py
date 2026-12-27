@@ -2,6 +2,10 @@
 
 Each function takes an AsyncResilientNeo4jDriver (or compatible async driver),
 executes a Cypher query, and returns a list of dicts.
+
+Every computation counts live records only (docs/removed-records.md): an artist, label, master or release Discogs removed
+is neither ranked nor counted. analytics-engine replaces each stored result on its next run, so a removed record drops
+out, and a returned one comes back, without other work.
 """
 
 import asyncio
@@ -10,6 +14,7 @@ from typing import Any
 import structlog
 
 from api.queries.helpers import run_query
+from api.queries.removed import cypher as with_removed
 
 
 logger = structlog.get_logger(__name__)
@@ -58,15 +63,18 @@ async def query_artist_centrality(driver: Any, limit: int = 100) -> list[dict[st
     """Query top artists by total edge count (degree centrality).
 
     Counts all relationships connected to each Artist node:
-    releases, labels, aliases, groups, and collaborations.
+    releases, labels, aliases, groups, and collaborations. Removed artists are not ranked. The degree is the degree
+    store's, so an edge to a removed release still counts: recounting live neighbours would expand every edge of every
+    artist, a whole-graph traversal (docs/removed-records.md).
     """
-    cypher = """
+    cypher = with_removed("""
     MATCH (a:Artist)
+    WHERE LIVE(a)
     WITH a, size([(a)-[]-() | 1]) AS edge_count
     ORDER BY edge_count DESC
     LIMIT $limit
     RETURN a.id AS artist_id, a.name AS artist_name, edge_count
-    """
+    """)
     results = await run_query(driver, cypher, database="neo4j", limit=limit)
     logger.info("🔍 Artist centrality query complete", count=len(results))
     return results
@@ -81,22 +89,22 @@ async def query_genre_trends(driver: Any, genre: str | None = None) -> list[dict
     default read budget. A timeout raises; it is never turned into an empty result.
     """
     if genre:
-        cypher = """
+        cypher = with_removed("""
         MATCH (r:Release)-[:IS]->(g:Genre {name: $genre})
-        WHERE r.year IS NOT NULL AND r.year > 0
+        WHERE r.year IS NOT NULL AND r.year > 0 AND LIVE(r)
         WITH g.name AS genre, (r.year / 10) * 10 AS decade, count(r) AS release_count
         ORDER BY decade
         RETURN genre, decade, release_count
-        """
+        """)
         results = await run_query(driver, cypher, database="neo4j", timeout=GENRE_TRENDS_QUERY_TIMEOUT_SECONDS, genre=genre)
     else:
-        cypher = """
+        cypher = with_removed("""
         MATCH (r:Release)-[:IS]->(g:Genre)
-        WHERE r.year IS NOT NULL AND r.year > 0
+        WHERE r.year IS NOT NULL AND r.year > 0 AND LIVE(r)
         WITH g.name AS genre, (r.year / 10) * 10 AS decade, count(DISTINCT r) AS release_count
         ORDER BY genre, decade
         RETURN genre, decade, release_count
-        """
+        """)
         results = await run_query(driver, cypher, database="neo4j", timeout=GENRE_TRENDS_QUERY_TIMEOUT_SECONDS)
     logger.info("🔍 Genre trends query complete", count=len(results), genre=genre)
     return results
@@ -106,45 +114,47 @@ async def query_genre_trends(driver: Any, genre: str | None = None) -> list[dict
 # flips for 0.54% of styles between dumps on release year against 1.69% on master year
 # (gm-design-4804 B4). ``DISTINCT`` keeps a release or master counted once per cell even if
 # the graph carries a duplicate edge; a masterless release adds no master.
-_STYLE_YEAR_CYPHER = """
+_STYLE_YEAR_CYPHER = with_removed("""
 MATCH (r:Release)-[:IS]->(s:Style)
-WHERE r.year IS NOT NULL AND r.year > 0
-OPTIONAL MATCH (r)-[:DERIVED_FROM]->(m:Master)
+WHERE r.year IS NOT NULL AND r.year > 0 AND LIVE(r)
+OPTIONAL MATCH (r)-[:DERIVED_FROM]->(m:Master) WHERE LIVE(m)
 WITH s.name AS style, r.year AS year,
      count(DISTINCT r) AS release_count, count(DISTINCT m) AS master_count
 ORDER BY style, year
 RETURN style, year, release_count, master_count
-"""
+""")
 
 # Co-tag counts: how many of a style's releases also carry each genre. The denominator is
 # every release tagged with the style, dated or not, because genre membership does not
 # depend on when a release came out.
-_STYLE_GENRE_CYPHER = """
+_STYLE_GENRE_CYPHER = with_removed("""
 MATCH (r:Release)-[:IS]->(s:Style)
+WHERE LIVE(r)
 MATCH (r)-[:IS]->(g:Genre)
 WITH s.name AS style, g.name AS genre, count(DISTINCT r) AS release_count
 ORDER BY style, genre
 RETURN style, genre, release_count
-"""
+""")
 
-_STYLE_TOTAL_CYPHER = """
+_STYLE_TOTAL_CYPHER = with_removed("""
 MATCH (r:Release)-[:IS]->(s:Style)
+WHERE LIVE(r)
 WITH s.name AS style, count(DISTINCT r) AS style_release_count
 RETURN style, style_release_count
-"""
+""")
 
 
 # Genre release-year cells, bucketed on the release's own year exactly as the style cells are,
 # with undated releases excluded the same way. The consumer derives genre emergence years from
 # these. ``DISTINCT`` keeps a release counted once per cell even if the graph carries a
 # duplicate edge.
-_GENRE_YEAR_CYPHER = """
+_GENRE_YEAR_CYPHER = with_removed("""
 MATCH (r:Release)-[:IS]->(g:Genre)
-WHERE r.year IS NOT NULL AND r.year > 0
+WHERE r.year IS NOT NULL AND r.year > 0 AND LIVE(r)
 WITH g.name AS genre, r.year AS year, count(DISTINCT r) AS release_count
 ORDER BY genre, year
 RETURN genre, year, release_count
-"""
+""")
 
 
 async def query_style_year_counts(driver: Any) -> dict[str, list[dict[str, Any]]]:
@@ -194,11 +204,13 @@ async def query_style_year_counts(driver: Any) -> dict[str, list[dict[str, Any]]
 # sorted every (style, master) pair at once, which exhausted the shared 3 GiB transaction pool. Each
 # subquery call releases its memory when it returns and keeps only ``$limit`` rows (``Top``), so the
 # peak follows the single largest style rather than the catalog.
-_STYLE_LANDMARK_CYPHER = """
+_STYLE_LANDMARK_CYPHER = with_removed("""
 MATCH (s:Style)
 CALL (s) {
   MATCH (r:Release)-[:IS]->(s)
+  WHERE LIVE(r)
   MATCH (r)-[:DERIVED_FROM]->(m:Master)
+  WHERE LIVE(m)
   WITH m, count(DISTINCT r) AS release_count
   ORDER BY release_count DESC, m.id
   LIMIT $limit
@@ -208,7 +220,7 @@ CALL (s) {
 }
 RETURN s.name AS style, master_id, title, year, release_count
 ORDER BY style, release_count DESC, master_id
-"""
+""")
 
 
 async def query_style_landmarks(driver: Any) -> dict[str, list[dict[str, Any]]]:
@@ -251,15 +263,15 @@ PLACEHOLDER_LABEL_IDS = ("1818",)
 PLACEHOLDER_LABEL_NAME = r"(?is)not on label *[(\[{].*|.*not on label.*self.?release.*"
 REAL_LABELS_NAMED_LIKE_PLACEHOLDERS = ("109707", "2614996")
 
-_LABEL_LONGEVITY_CYPHER = """
+_LABEL_LONGEVITY_CYPHER = with_removed("""
 MATCH (l:Label)
-WHERE l.name IS NOT NULL
+WHERE l.name IS NOT NULL AND LIVE(l)
 WITH l, l.id IN $placeholder_ids
         OR (l.name =~ $placeholder_name AND NOT l.id IN $real_lookalike_ids) AS is_placeholder
 WHERE is_placeholder = $placeholders
 CALL (l) {
   MATCH (r:Release)-[:ON]->(l)
-  WHERE r.year > 0
+  WHERE r.year > 0 AND LIVE(r)
   RETURN min(r.year) AS first_year, max(r.year) AS last_year, count(DISTINCT r) AS total_releases
 }
 WITH l, is_placeholder, first_year, last_year, total_releases, last_year - first_year + 1 AS years_active
@@ -268,7 +280,7 @@ ORDER BY years_active DESC, total_releases DESC, l.id
 LIMIT $limit
 CALL (l) {
   MATCH (r:Release)-[:ON]->(l)
-  WHERE r.year > 0
+  WHERE r.year > 0 AND LIVE(r)
   WITH (r.year / 10) * 10 AS decade, count(DISTINCT r) AS decade_count
   ORDER BY decade_count DESC, decade
   LIMIT 1
@@ -277,7 +289,7 @@ CALL (l) {
 RETURN l.id AS label_id, l.name AS label_name,
        first_year, last_year, years_active,
        total_releases, peak_decade, is_placeholder
-"""
+""")
 
 
 def _longevity_rank(row: dict[str, Any]) -> tuple[int, int, str]:
@@ -346,15 +358,16 @@ async def query_monthly_anniversaries(
 
     target_years = [current_year - m for m in milestone_years]
 
-    cypher = """
+    cypher = with_removed("""
     UNWIND $target_years AS target_year
     MATCH (m:Master {year: target_year})
-    OPTIONAL MATCH (m)-[:BY]->(a:Artist)
+    WHERE LIVE(m)
+    OPTIONAL MATCH (m)-[:BY]->(a:Artist) WHERE LIVE(a)
     WITH m, collect(DISTINCT a.name)[0] AS artist_name
     RETURN m.id AS master_id, m.title AS title, artist_name,
            m.year AS release_year
     ORDER BY m.year ASC
-    """
+    """)
     results = await run_query(driver, cypher, database="neo4j", target_years=target_years)
     logger.info(
         "🔍 Monthly anniversaries query complete",
@@ -376,10 +389,11 @@ async def query_monthly_anniversaries(
 # (302 MB of the 310 MB peak on a 1/20 scale graph), which exhausted the shared 3 GiB transaction pool
 # in 14 s on Lux. Starting from a bound style there is nothing to join, only an expansion. Grouping
 # on the node, not its name, reads a name per co-tagged style rather than per expanded edge.
-_STYLE_COTAG_CYPHER = """
+_STYLE_COTAG_CYPHER = with_removed("""
 MATCH (s:Style)
 CALL (s) {
   MATCH (r:Release)-[:IS]->(s)
+  WHERE LIVE(r)
   MATCH (r)-[:IS]->(other:Style)
   WHERE other <> s
   WITH other, count(DISTINCT r) AS release_count
@@ -389,7 +403,7 @@ CALL (s) {
 }
 RETURN s.name AS style, other, release_count
 ORDER BY style, release_count DESC, other
-"""
+""")
 
 
 async def query_style_cotags(driver: Any) -> dict[str, list[dict[str, Any]]]:

@@ -246,6 +246,18 @@ async def test_execute_find_path_no_path(runner: NLQToolRunner) -> None:
 
 
 @pytest.mark.asyncio
+async def test_execute_find_path_to_a_removed_record_says_so(runner: NLQToolRunner) -> None:
+    """An endpoint Discogs removed is not answered "No path found" (docs/removed-records.md)."""
+    from api.queries.neo4j_queries import PathEndpointRemovedError
+
+    with patch("api.queries.neo4j_queries.find_shortest_path", new_callable=AsyncMock, side_effect=PathEndpointRemovedError("l1")):
+        result = await runner.execute("find_path", {"from_id": "a1", "to_id": "l1"})
+    assert result["removed_from_discogs"] is True
+    assert "No path found" not in result["error"]
+    assert "'l1' was removed from Discogs" in result["error"]
+
+
+@pytest.mark.asyncio
 async def test_execute_find_path_clamps_oversized_max_depth(runner: NLQToolRunner) -> None:
     """Regression: a model-steered max_depth far beyond
     the HTTP route's bound must be clamped before it reaches find_shortest_path's

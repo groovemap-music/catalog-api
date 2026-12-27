@@ -480,7 +480,7 @@ async def test_strata_read_on_a_seeded_graph(
     copies = await _seed_strata_copies(postgres_pool, user_id)
 
     root = await get_strata_root(neo4j_driver, "1")
-    assert root == {"id": "1", "name": "Strata Root", "releases": 5}
+    assert root == {"id": "1", "name": "Strata Root", "releases": 5, "removed_from_discogs": False, "removed_in_dump": None}
     assert await get_strata_root(neo4j_driver, "404") is None
     catalog = await get_strata_catalog(neo4j_driver, postgres_pool, "1", root["name"])
     marks = await get_strata_marks(neo4j_driver, user_id, "1", postgres_pool)
@@ -684,7 +684,7 @@ async def test_a_root_above_the_strata_ceiling_is_sized_without_reading_its_rele
         root = await get_strata_root(neo4j_driver, "big")
         elapsed = perf_counter() - started
 
-        assert root == {"id": "big", "name": "Placeholder", "releases": above}
+        assert root == {"id": "big", "name": "Placeholder", "releases": above, "removed_from_discogs": False, "removed_in_dump": None}
         assert root["releases"] > MAX_ROOT_RELEASES
         assert elapsed < 1.0
         big_hits, operators = await _root_db_hits(neo4j_driver, "big")

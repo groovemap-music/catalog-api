@@ -31,6 +31,7 @@ from api.queries.recommend_queries import (
     get_profiled_artists,
     score_discoveries,
 )
+from api.queries.removed import mark_fields
 from api.queries.similar_precomputed_queries import (
     PrecomputedList,
     fuse,
@@ -211,7 +212,7 @@ async def similar_artists(
         artist_name=identity["artist_name"],
         similar=[SimilarArtist(**r, gm_id=gm_ids.get(str(r.get("artist_id")))) for r in ranked],
     )
-    response_data = response.model_dump()
+    response_data = {**response.model_dump(), **mark_fields(identity)}
 
     # Cached before the ids are stamped, so the body in Valkey never carries one: an
     # impression records a list having been shown, and the request that filled the cache

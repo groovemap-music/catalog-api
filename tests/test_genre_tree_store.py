@@ -210,3 +210,21 @@ async def test_loop_retries_when_another_replica_holds_the_lock_and_nothing_is_s
     assert delays[0] == 30
     assert built.await_count == 1
     assert await store.get_genre_tree() == TREE
+
+
+@pytest.mark.asyncio
+async def test_a_new_import_state_rebuilds_with_unchanged_counts(valkey: FakeValkey, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: ARG001
+    """Marking or unmarking removed records moves no stored genre count, so the import state is part of the signature.
+
+    The tree then follows the next import on every replica without a restart (docs/removed-records.md).
+    """
+    from api import import_cache
+
+    monkeypatch.setattr(import_cache, "_observed_state", "1|removed-1")
+    sig, build = _queries()
+    with sig, build as built:
+        assert await store.refresh_once(object()) is True
+        assert await store.refresh_once(object()) is False
+        monkeypatch.setattr(import_cache, "_observed_state", "2|removed-1")
+        assert await store.refresh_once(object()) is True
+        assert built.await_count == 2

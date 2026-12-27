@@ -50,14 +50,15 @@ class TestArtistRanking:
     async def test_the_candidate_pool_is_wider_than_the_limit(self) -> None:
         _, params = await _sent(neo4j_queries.autocomplete_artist, 10)
 
-        assert params["pool"] == 50
+        # Twice the ranked pool: removed artists are dropped after YIELD, so the pool reaching the limit leaves room.
+        assert params["pool"] == 100
         assert params["limit"] == 10
 
     @pytest.mark.asyncio
     async def test_a_limit_above_the_pool_is_never_cut_below_the_limit(self) -> None:
         _, params = await _sent(neo4j_queries.autocomplete_artist, 60)
 
-        assert params["pool"] == 60
+        assert params["pool"] == 120
         assert params["limit"] == 60
 
 
@@ -67,7 +68,7 @@ class TestOtherEntitiesAreUnchanged:
         text, params = await _sent(neo4j_queries.autocomplete_label, 10)
 
         assert "release_count" not in text
-        assert params["pool"] == 10
+        assert params["pool"] == 20  # labels are marked too: twice the limit, filtered after YIELD
 
     @pytest.mark.asyncio
     async def test_genre_keeps_the_original_order(self) -> None:

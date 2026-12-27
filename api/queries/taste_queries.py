@@ -10,6 +10,7 @@ from typing import Any
 from common import AsyncResilientNeo4jDriver
 
 from api.queries.helpers import run_count, run_query
+from api.queries.removed import cypher as with_removed
 from api.queries.strata_queries import _recorded
 from api.taste_projection import HeldItem, build_taste_projection
 
@@ -121,13 +122,14 @@ async def get_blind_spots(
 
     Carries `u` through WITH clauses (no re-lookup). Scores by artist_overlap.
     """
-    cypher = """
+    # A blind spot is evidenced by live releases only; the collection side counts everything the user holds.
+    cypher = with_removed("""
     MATCH (u:User {id: $user_id})-[:COLLECTED]->(r:Release)-[:BY]->(a:Artist)
     WITH u, a, count(r) AS artist_releases
     ORDER BY artist_releases DESC
     LIMIT 20
     MATCH (a)<-[:BY]-(other:Release)-[:IS]->(g:Genre)
-    WHERE NOT (u)-[:COLLECTED]->(other)
+    WHERE NOT (u)-[:COLLECTED]->(other) AND LIVE(other)
     WITH u, g.name AS genre, count(DISTINCT a) AS artist_overlap,
          collect(DISTINCT other.title)[0] AS example_release
     OPTIONAL MATCH (u)-[:COLLECTED]->(cr:Release)-[:IS]->(cg:Genre)
@@ -137,7 +139,7 @@ async def get_blind_spots(
     RETURN genre, artist_overlap, example_release
     ORDER BY artist_overlap DESC
     LIMIT $limit
-    """
+    """)
     return await run_query(driver, cypher, timeout=120, user_id=user_id, limit=limit)
 
 

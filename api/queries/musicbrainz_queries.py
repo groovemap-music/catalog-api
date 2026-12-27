@@ -7,6 +7,8 @@ from psycopg import sql
 from psycopg.rows import dict_row
 
 from api.queries.helpers import run_query, run_single
+from api.queries.removed import cypher as with_removed
+from api.queries.removed import mark_fields
 
 
 # The relationship types musicbrainz-graph-enricher writes between two artists (its
@@ -60,12 +62,13 @@ async def get_artist_musicbrainz(neo4j_driver: Any, discogs_id: int | str) -> di
     """Fetch MusicBrainz metadata for a Discogs artist from Neo4j."""
     row = await run_single(
         neo4j_driver,
-        """MATCH (a:Artist {id: $discogs_id})
+        # Looked up by id, so an artist Discogs removed is still answered, marked (docs/removed-records.md).
+        with_removed("""MATCH (a:Artist {id: $discogs_id})
            WHERE a.mbid IS NOT NULL
            RETURN a.mbid AS mbid, a.mb_type AS type, a.mb_gender AS gender,
                   a.mb_begin_date AS begin_date, a.mb_end_date AS end_date,
                   a.mb_area AS area, a.mb_begin_area AS begin_area,
-                  a.mb_disambiguation AS disambiguation""",
+                  a.mb_disambiguation AS disambiguation, MARKS(a)"""),
         discogs_id=discogs_id,
     )
     if not row:
@@ -80,6 +83,7 @@ async def get_artist_musicbrainz(neo4j_driver: Any, discogs_id: int | str) -> di
         "area": row["area"],
         "begin_area": row["begin_area"],
         "disambiguation": row["disambiguation"],
+        **mark_fields(row),
     }
 
 
@@ -87,16 +91,18 @@ async def get_artist_musicbrainz(neo4j_driver: Any, discogs_id: int | str) -> di
 # edge into the artist (audit H14). Output is the same rows as the untyped pattern for every type
 # the enricher writes, which MB_ARTIST_RELATIONSHIP_TYPES lists.
 _MB_RELATIONSHIPS_CYPHER = """MATCH (a:Artist {id: $discogs_id})-[r:__MB_TYPES__]->(target:Artist)
-   WHERE r.source = 'musicbrainz'
+   WHERE r.source = 'musicbrainz' AND LIVE(target)
    RETURN type(r) AS type, target.id AS target_id, target.name AS target_name,
           'outgoing' AS direction, r.begin_date AS begin_date,
           r.end_date AS end_date, r.attributes AS attributes
    UNION ALL
    MATCH (source:Artist)-[r:__MB_TYPES__]->(a:Artist {id: $discogs_id})
-   WHERE r.source = 'musicbrainz'
+   WHERE r.source = 'musicbrainz' AND LIVE(source)
    RETURN type(r) AS type, source.id AS target_id, source.name AS target_name,
           'incoming' AS direction, r.begin_date AS begin_date,
           r.end_date AS end_date, r.attributes AS attributes""".replace("__MB_TYPES__", _MB_TYPES)
+# A related artist Discogs removed is left out (docs/removed-records.md); the artist asked for is matched by id either way.
+_MB_RELATIONSHIPS_CYPHER = with_removed(_MB_RELATIONSHIPS_CYPHER)
 
 
 async def get_artist_mb_relationships(neo4j_driver: Any, discogs_id: int | str) -> list[dict[str, Any]]:
@@ -160,7 +166,8 @@ async def get_enrichment_status(pool: Any, neo4j_driver: Any) -> dict[str, Any]:
     for entity, label in [("artists", "Artist"), ("labels", "Label"), ("releases", "Release")]:
         row = await run_single(
             neo4j_driver,
-            f"MATCH (n:{label}) WHERE n.mbid IS NOT NULL RETURN COUNT(n) AS total",  # nosemgrep
+            # Live records only (docs/removed-records.md); still an index seek on mbid, with the mark as a filter.
+            f"MATCH (n:{label}) WHERE n.mbid IS NOT NULL AND coalesce(n.removed_from_discogs, false) = false RETURN COUNT(n) AS total",  # nosemgrep
         )
         stats["musicbrainz"][entity]["enriched_in_neo4j"] = row["total"] if row else 0
 

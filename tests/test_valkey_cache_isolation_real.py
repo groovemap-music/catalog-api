@@ -33,6 +33,13 @@ from tests.valkey_noeviction_services import (
 )
 
 
+def _marker(state: str) -> str:
+    """The stored marker for an import state: the state plus the read rules it was served under."""
+    from api.import_cache import READ_RULES_VERSION
+
+    return f"{state}|{READ_RULES_VERSION}"
+
+
 pytestmark = [pytest.mark.integration, pytest.mark.valkey_noeviction, pytest.mark.asyncio(loop_scope="function")]
 
 VALUE = "x" * 2048
@@ -200,7 +207,7 @@ async def test_the_import_invalidation_raises_with_the_cache_down_and_the_marker
     from api import import_cache
 
     await pair.routed.set(valkey_key("explore:artist:a"), "stale")
-    await pair.routed.set(import_cache._MARKER_KEY, "1")
+    await pair.routed.set(import_cache._MARKER_KEY, _marker("1"))
     pair.cache_container.remove()
 
     with (
@@ -211,7 +218,7 @@ async def test_the_import_invalidation_raises_with_the_cache_down_and_the_marker
     ):
         await import_cache.check_import_cache(AsyncMock(), pair.routed, None)
 
-    assert await pair.routed.get(import_cache._MARKER_KEY) == "1"
+    assert await pair.routed.get(import_cache._MARKER_KEY) == _marker("1")
 
 
 async def test_admin_storage_reports_each_instance_with_its_own_policy_and_evictions(pair: Pair) -> None:

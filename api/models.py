@@ -231,6 +231,9 @@ class LabelDNA(BaseModel):
     formats: list[FormatWeight]  # deprecated — see MediaFamilyWeight docstring
     media: list[MediaFamilyWeight]
     decades: list[DecadeCount]
+    # Additive (docs/removed-records.md): true when Discogs removed the label, which is still answered by id.
+    removed_from_discogs: bool = False
+    removed_in_dump: str | None = None
 
 
 class SimilarLabel(BaseModel):
@@ -1247,6 +1250,9 @@ class FitRelease(BaseModel):
     # record *and this collector*, and conflating them would make a common record the
     # collector obviously wants look like a worse buy than a rare one they do not.
     rarity: FitRarity | None = None
+    # Additive (docs/removed-records.md): true when Discogs removed the release; removed_in_dump is that dump's version.
+    removed_from_discogs: bool = False
+    removed_in_dump: str | None = None
 
 
 class FitProfile(BaseModel):

@@ -21,14 +21,16 @@ from typing import Any, Final
 
 import structlog
 
+from api import import_cache
 from api.queries import genre_tree_queries
 from api.valkey_keys import valkey_key
 
 
 logger = structlog.get_logger(__name__)
 
-SNAPSHOT_KEY: Final = valkey_key("genre-tree:v1")
-LOCK_KEY: Final = valkey_key("genre-tree:v1:lock")
+# v2: the co-occurrence leaves records Discogs removed out (docs/removed-records.md); a v1 tree still counts them.
+SNAPSHOT_KEY: Final = valkey_key("genre-tree:v2")
+LOCK_KEY: Final = valkey_key("genre-tree:v2:lock")
 # Longer than a full build (about a minute on lux), so a crashed builder's lock expires on its own.
 LOCK_SECONDS: Final = 900
 DEFAULT_MAX_AGE_SECONDS: Final = 86_400
@@ -137,7 +139,9 @@ async def refresh_once(driver: Any, *, max_age: float = DEFAULT_MAX_AGE_SECONDS,
         stored = await _load_from_valkey()
         if stored is not None and (_snapshot is None or stored.built_at > _snapshot.built_at):
             _snapshot = stored  # another replica built a newer one
-        signature = await genre_tree_queries.get_genre_signature(driver)
+        # The import-cache state is part of the signature: an import can mark or unmark removed records without moving the
+        # stored genre counts, and the tree must follow it without a restart.
+        signature = f"{await genre_tree_queries.get_genre_signature(driver)}|{import_cache.observed_state() or ''}"
         held = _snapshot
         if not force and held is not None and held.signature == signature and (time.time() - held.built_at) < max_age:
             return False

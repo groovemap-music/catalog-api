@@ -41,6 +41,7 @@ from common import AsyncResilientNeo4jDriver
 from psycopg.rows import dict_row
 
 from api.queries.helpers import run_query, run_single
+from api.queries.removed import cypher as with_removed
 from api.valkey_keys import valkey_key
 
 
@@ -78,7 +79,8 @@ def collection_cache_key(user_id: str) -> str:
     return valkey_key(f"recommend:explore:{user_id}:fit:collection")
 
 
-# One row per held release, carrying only the facets a fit component reads. `collect`
+# One row per held release, carrying only the facets a fit component reads. Releases Discogs removed stay in: they are the
+# collector's own holdings, and a fit answer must still know they hold them (docs/removed-records.md). `collect`
 # skips nulls, so a release with no label contributes an empty list rather than a `[null]`.
 _COLLECTION_CYPHER: Final = """
 MATCH (u:User {id: $user_id})-[:COLLECTED]->(r:Release)
@@ -100,11 +102,14 @@ RETURN r.id AS release_id,
 # the optional matches never multiply out into a cartesian product: a master with forty
 # siblings and a release with three styles would otherwise produce a hundred and twenty
 # intermediate rows for a query that returns one.
-_RELEASE_CONTEXT_CYPHER: Final = """
+#
+# The candidate is looked up by id, so a release Discogs removed is still answered, marked. Its artists, labels, master and
+# sibling pressings are live ones only: a removed pressing is not another pressing of the record (docs/removed-records.md).
+_RELEASE_CONTEXT_CYPHER: Final = with_removed("""
 MATCH (r:Release {id: $release_id})
-OPTIONAL MATCH (r)-[:BY]->(artist:Artist)
+OPTIONAL MATCH (r)-[:BY]->(artist:Artist) WHERE LIVE(artist)
 WITH r, collect(DISTINCT CASE WHEN artist IS NULL THEN NULL ELSE {id: artist.id, name: artist.name} END) AS artists
-OPTIONAL MATCH (r)-[:ON]->(label:Label)
+OPTIONAL MATCH (r)-[:ON]->(label:Label) WHERE LIVE(label)
 WITH r, artists, collect(DISTINCT CASE WHEN label IS NULL THEN NULL ELSE {id: label.id, name: label.name} END) AS labels
 OPTIONAL MATCH (r)-[:IS]->(genre:Genre)
 WITH r, artists, labels, collect(DISTINCT genre.name) AS genres
@@ -112,10 +117,10 @@ OPTIONAL MATCH (r)-[:IS]->(style:Style)
 WITH r, artists, labels, genres, collect(DISTINCT style.name) AS styles
 OPTIONAL MATCH (r)-[:ISSUED_ON]->(medium:Medium)
 WITH r, artists, labels, genres, styles, collect(DISTINCT medium.family) AS media_families
-OPTIONAL MATCH (r)-[:DERIVED_FROM]->(master:Master)
+OPTIONAL MATCH (r)-[:DERIVED_FROM]->(master:Master) WHERE LIVE(master)
 WITH r, artists, labels, genres, styles, media_families, master
 OPTIONAL MATCH (master)<-[:DERIVED_FROM]-(sibling:Release)
-WHERE sibling.id <> r.id
+WHERE sibling.id <> r.id AND LIVE(sibling)
 OPTIONAL MATCH (sibling)-[:ISSUED_ON]->(sibling_medium:Medium)
 WITH r, artists, labels, genres, styles, media_families, master, sibling,
      collect(DISTINCT sibling_medium.family) AS sibling_families
@@ -125,8 +130,8 @@ WITH r, artists, labels, genres, styles, media_families, master,
      END) AS siblings
 RETURN r.id AS id, r.title AS title, r.year AS year,
        artists, labels, genres, styles, media_families,
-       master.id AS master_id, master.title AS master_title, siblings
-"""
+       master.id AS master_id, master.title AS master_title, siblings, MARKS(r)
+""")
 
 # Two columns, not the sixteen `get_rarity_for_release` reads: the fit profile shows the
 # score and the tier, and a request path has no use for the per-signal breakdown.

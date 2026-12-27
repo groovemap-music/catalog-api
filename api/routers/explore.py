@@ -18,6 +18,7 @@ from psycopg.errors import QueryCanceled
 from api import genre_tree_store, request_budgets
 from api.cache_budget import store_within_budget
 from api.dependencies import get_optional_user
+from api.import_cache import observed_state
 from api.limiter import caller_key_func, limit_for, limiter
 from api.models import PathNode, PathResponse
 from api.path_identifiers import is_refused_identifier, unknown_route
@@ -30,6 +31,7 @@ from api.queries.neo4j_queries import (
     EXPLORE_DISPATCH,
     TRENDS_DISPATCH,
     AmbiguousLabelNameError,
+    PathEndpointRemovedError,
     PathTooBroadError,
     TrendsBusyError,
     find_shortest_path,
@@ -46,6 +48,7 @@ from api.queries.neo4j_queries import (
     MAX_PATH_DEPTH as _MAX_PATH_DEPTH,
 )
 from api.queries.release_media_queries import get_release_catalog_blocks, get_release_media
+from api.queries.removed import mark_fields
 from api.queries.strata_queries import get_shared_personnel, get_strata_catalog, get_strata_labels, get_strata_marks, get_strata_root
 from api.strata import (
     DEFAULT_BUDGET,
@@ -92,13 +95,15 @@ def configure(neo4j: Any, jwt_secret: str | None, valkey: Any = None, pg_pool: A
     _pg_pool = pg_pool
 
 
-_autocomplete_cache: OrderedDict[tuple[str, str, int], list[dict[str, Any]]] = OrderedDict()
+# Keyed on the import-cache state too, so an import (which may mark or unmark records Discogs removed) retires every entry
+# without a restart (docs/removed-records.md).
+_autocomplete_cache: OrderedDict[tuple[str, str, int, str], list[dict[str, Any]]] = OrderedDict()
 _AUTOCOMPLETE_CACHE_MAX = 512
 _autocomplete_lock: asyncio.Lock | None = None  # lazy init to avoid binding to wrong event loop
 
 
-def _get_cache_key(query: str, entity_type: str, limit: int) -> tuple[str, str, int]:
-    return (query.lower().strip(), entity_type, limit)
+def _get_cache_key(query: str, entity_type: str, limit: int) -> tuple[str, str, int, str]:
+    return (query.lower().strip(), entity_type, limit, observed_state() or "")
 
 
 def _build_categories(entity_type: str, result: dict[str, Any]) -> list[dict[str, Any]]:
@@ -189,6 +194,13 @@ async def explore(
     type: str = Query("artist"),
     id: str | None = Query(None, description="Label id; identifies one label when several share a name (type=label)"),
 ) -> JSONResponse:
+    """One artist, genre, label or style by name (a label also by ``id``), with its category counts.
+
+    A record Discogs removed is not found by name. A label looked up by ``id`` is answered even when removed, with
+    ``removed_from_discogs: true`` and its ``removed_in_dump``. The counts are discogs-graph-enricher's stored totals
+    where it wrote them, and those can still count removed records until the enricher leaves them out
+    (docs/removed-records.md); the lists behind them never include removed records.
+    """
     if not _neo4j_driver:
         return JSONResponse(content={"error": "Service not ready"}, status_code=503)
     entity_type = type.lower()
@@ -292,6 +304,14 @@ async def expand(
     before_year: int | None = Query(default=None, ge=1900, le=2030),
     id: str | None = Query(None, description="Label id; identifies one label when several share a name (type=label)"),
 ) -> JSONResponse:
+    """One page of a node's children in a category, with ``total``, ``offset``, ``limit`` and ``has_more``.
+
+    ``children`` never include a record Discogs removed. ``has_more`` is true exactly when another child follows this
+    page: the page is read one row long, so it never promises an empty next page. ``total`` can be higher than the
+    number of children there are, because some totals are discogs-graph-enricher's stored counts, which may still
+    count removed records until the enricher leaves them out; page with ``has_more``, not with ``total``
+    (docs/removed-records.md).
+    """
     if not _neo4j_driver:
         return JSONResponse(content={"error": "Service not ready"}, status_code=503)
     entity_type = type.lower()
@@ -322,11 +342,14 @@ async def expand(
             id_kwargs["label_id"] = label_id if label_id else await resolve_label_id(_neo4j_driver, node_id)
         except AmbiguousLabelNameError as exc:
             return _ambiguous_label_response(exc)
-    results, total = await asyncio.gather(
-        query_func(_neo4j_driver, node_id, limit, offset, before_year=before_year, **id_kwargs),
+    # One row past the page decides has_more, never the total: a stored total can still count records Discogs removed
+    # (docs/removed-records.md), and a page must not promise a next page that is empty.
+    rows, total = await asyncio.gather(
+        query_func(_neo4j_driver, node_id, limit + 1, offset, before_year=before_year, **id_kwargs),
         count_func(_neo4j_driver, node_id, before_year=before_year, **id_kwargs),
     )
-    body = {"children": results, "total": total, "offset": offset, "limit": limit, "has_more": offset + len(results) < total}
+    results = rows[:limit]
+    body = {"children": results, "total": total, "offset": offset, "limit": limit, "has_more": len(rows) > limit}
     # Only pages worth caching are written (see _expand_page_is_cacheable); an empty page never is.
     if _valkey and cacheable and results and total >= _EXPAND_CACHE_MIN_TOTAL:
         try:
@@ -503,7 +526,7 @@ async def strata(
 
             # The catalog side depends on the root alone; the caller's marks start from their
             # own edges. Neither waits on the other.
-            catalog, marks = await asyncio.gather(get_strata_catalog(_neo4j_driver, _pg_pool, artist_id, root["name"]), read_marks())
+            catalog, marks = await asyncio.gather(get_strata_catalog(_neo4j_driver, _pg_pool, artist_id, root["name"], root), read_marks())
             await _store_strata_catalog(catalog, root["releases"])
         try:
             # Folding a root near the ceiling is CPU work measured in hundreds of milliseconds,
@@ -560,6 +583,7 @@ async def get_collaborators(
             "artist_name": identity["artist_name"],
             "collaborators": collaborators,
             "total": total,
+            **mark_fields(identity),
         }
     )
 
@@ -725,6 +749,18 @@ _VALID_PATH_TYPES = frozenset(EXPLORE_DISPATCH.keys())
 # diverge again.
 
 
+def _removed_endpoint_response(kind: str, picked: str, removed_in_dump: str | None) -> JSONResponse:
+    """The not-found answer for a path endpoint that Discogs removed, with the mark that says so."""
+    return JSONResponse(
+        content={
+            "error": f"{kind.capitalize()} '{picked}' was removed from Discogs",
+            "removed_from_discogs": True,
+            "removed_in_dump": removed_in_dump,
+        },
+        status_code=404,
+    )
+
+
 def _label_id_kwargs(entity_type: str, label_id: str | None) -> dict[str, str]:
     """``label_id=`` for an explore call on one label by id; nothing for other types or a bare name."""
     return {"label_id": label_id} if entity_type == "label" and label_id else {}
@@ -784,6 +820,11 @@ async def find_path(
             content={"error": f"{to_type.capitalize()} '{to_name}' not found"},
             status_code=404,
         )
+    # An endpoint picked by id may be a record Discogs removed. "No path" would read as a fact about the music, so it is
+    # answered like a missing endpoint, with the additive mark saying why (docs/removed-records.md).
+    for node, kind, picked in ((from_node, from_type, from_name), (to_node, to_type, to_name)):
+        if node.get("removed_from_discogs"):
+            return _removed_endpoint_response(kind, picked, node.get("removed_in_dump"))
 
     try:
         raw = await find_shortest_path(
@@ -794,6 +835,9 @@ async def find_path(
             from_type=from_type_lower,
             to_type=to_type_lower,
         )
+    except PathEndpointRemovedError as exc:
+        picked, kind = (from_name, from_type) if exc.endpoint_id == str(from_node["id"]) else (to_name, to_type)
+        return _removed_endpoint_response(kind, picked, None)
     except PathTooBroadError as exc:
         logger.info("🛑 Path search refused: both endpoints are hubs", from_degree=exc.from_degree, to_degree=exc.to_degree)
         return JSONResponse(

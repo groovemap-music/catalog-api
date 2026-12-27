@@ -45,6 +45,7 @@ from api.identity import native_ids_for
 from api.limiter import limiter
 from api.models import FitProfile, FitSessionProfile
 from api.queries.fit_queries import get_collection_ids, get_release_context, get_release_rarity
+from api.queries.removed import mark_fields
 from api.valkey_keys import valkey_key
 
 
@@ -162,6 +163,7 @@ async def release_fit(
                 "year": context.get("year"),
                 "media_families": context.get("media_families") or [],
                 "rarity": rarity,
+                **mark_fields(context),
             },
             "fit": profile["fit"],
             "components": _components(profile, with_entries=with_entries),
