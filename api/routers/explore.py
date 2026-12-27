@@ -16,7 +16,7 @@ from neo4j.exceptions import ClientError as Neo4jClientError
 from psycopg.errors import QueryCanceled
 
 from api import genre_tree_store, request_budgets
-from api.cache_budget import store_within_budget
+from api.cache_budget import budget_for, store_within_budget
 from api.dependencies import get_optional_user
 from api.import_cache import observed_state
 from api.limiter import caller_key_func, limit_for, limiter
@@ -64,7 +64,7 @@ from api.strata import (
     encode_catalog,
     label_targets,
 )
-from api.telemetry import CACHE_EXPAND, CACHE_EXPLORE, CACHE_STRATA, CACHE_TRENDS, cache_get, record_cache_write_failure
+from api.telemetry import CACHE_EXPAND, CACHE_EXPLORE, CACHE_STRATA, CACHE_STRATA_PERSONNEL, CACHE_TRENDS, cache_get, record_cache_write_failure
 from api.valkey_keys import valkey_key
 
 
@@ -257,8 +257,9 @@ _EXPAND_CACHE_MAX_PAGES = 20
 
 
 # A global budget on top of the per-page rules: an index of live expand keys (a sorted set scored by expiry)
-# caps how many exist at once. At about 10 KB a page this is on the order of 100 MB, whatever callers send.
-_EXPAND_CACHE_MAX_KEYS = 10_000
+# caps how many exist at once, and a page over the per-value cap is not stored; both come from api/cache_budget.py's BUDGETS.
+_EXPAND_CACHE_MAX_KEYS = budget_for(CACHE_EXPAND).max_keys
+_EXPAND_CACHE_MAX_VALUE_BYTES = budget_for(CACHE_EXPAND).max_value_bytes
 _EXPAND_INDEX_KEY = valkey_key("expand:index")
 
 
@@ -269,9 +270,12 @@ async def _store_expand_page(cache_key: str, body: dict[str, Any]) -> None:
     if await _valkey.zcard(_EXPAND_INDEX_KEY) >= _EXPAND_CACHE_MAX_KEYS:
         record_cache_write_failure(CACHE_EXPAND, RuntimeError("expand cache budget spent"))
         return
+    encoded = json.dumps(body)
+    if len(encoded.encode("utf-8")) > _EXPAND_CACHE_MAX_VALUE_BYTES:
+        return  # a page past the per-value cap is answered, not stored
     await _valkey.zadd(_EXPAND_INDEX_KEY, {cache_key: now + _EXPLORE_CACHE_TTL})
     await _valkey.expire(_EXPAND_INDEX_KEY, _EXPLORE_CACHE_TTL)
-    await _valkey.setex(cache_key, _EXPLORE_CACHE_TTL, json.dumps(body))
+    await _valkey.setex(cache_key, _EXPLORE_CACHE_TTL, encoded)
 
 
 def _expand_page_is_cacheable(limit: int, offset: int, before_year: int | None) -> bool:
@@ -393,9 +397,7 @@ _STRATA_EDGES_PER_MASTER = 4
 
 
 # A strata catalog is the whole ladder of a root of up to MAX_ROOT_RELEASES (134,051) releases, megabytes
-# rather than the ~10 KB of the other caches, so it gets 100 keys of at most 1 MB (100 MB), and a larger catalog is answered uncached.
-_STRATA_CACHE_MAX_KEYS = 100
-_STRATA_CACHE_MAX_VALUE_BYTES = 1_048_576
+# rather than the ~10 KB of the other caches, so BUDGETS gives it 30 keys of at most 1 MB, and a larger catalog is answered uncached.
 
 
 def _strata_cache_key(artist_id: str) -> str:
@@ -427,8 +429,6 @@ async def _store_strata_catalog(catalog: Catalog, releases: int) -> None:
             key=_strata_cache_key(catalog.root_id),
             value=encode_catalog(catalog),
             ttl=_EXPLORE_CACHE_TTL,
-            max_keys=_STRATA_CACHE_MAX_KEYS,
-            max_value_bytes=_STRATA_CACHE_MAX_VALUE_BYTES,
             cost=releases,
             min_cost=_MIN_CACHE_RELEASES,
         )
@@ -454,7 +454,7 @@ async def _shared_personnel(master_ids: list[str], limit: int) -> list[dict[str,
     cache_key = _shared_personnel_cache_key(master_ids, limit)
     if _valkey:
         try:
-            cached = await cache_get(_valkey, cache_key, cache=CACHE_STRATA)
+            cached = await cache_get(_valkey, cache_key, cache=CACHE_STRATA_PERSONNEL)
             if cached:
                 return json.loads(cached)  # type: ignore[no-any-return]
         except Exception:
@@ -462,9 +462,15 @@ async def _shared_personnel(master_ids: list[str], limit: int) -> list[dict[str,
     edges = await get_shared_personnel(_neo4j_driver, master_ids, limit=limit)
     if _valkey:
         try:
-            await _valkey.setex(cache_key, _EXPLORE_CACHE_TTL, json.dumps(edges, separators=(",", ":")))
+            await store_within_budget(
+                _valkey,
+                cache=CACHE_STRATA_PERSONNEL,
+                key=cache_key,
+                value=json.dumps(edges, separators=(",", ":")),
+                ttl=_EXPLORE_CACHE_TTL,
+            )
         except Exception as exc:
-            record_cache_write_failure(CACHE_STRATA, exc)
+            record_cache_write_failure(CACHE_STRATA_PERSONNEL, exc)
     return edges
 
 

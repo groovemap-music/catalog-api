@@ -47,8 +47,6 @@ _valkey: Any = None
 
 # Valkey cache TTL for label DNA (24 hours — data changes only on import)
 # Both keys carry the caller's label id, so these caches live under the shared key budget (gm-catalog-api-53q1).
-_ANON_CACHE_MAX_KEYS = 1_000
-_ANON_CACHE_MAX_VALUE_BYTES = 32_768
 _LABEL_DNA_CACHE_TTL = 86400
 
 
@@ -177,8 +175,6 @@ async def _build_dna(label_id: str) -> tuple[LabelDNA | None, str]:
                 key=cache_key,
                 value=json.dumps(dna.model_dump(), default=str),
                 ttl=_LABEL_DNA_CACHE_TTL,
-                max_keys=_ANON_CACHE_MAX_KEYS,
-                max_value_bytes=_ANON_CACHE_MAX_VALUE_BYTES,
                 cost=release_count,
             )
         except Exception as exc:
@@ -268,8 +264,6 @@ async def similar_labels(
                 key=cache_key,
                 value=json.dumps(response_data, default=str),
                 ttl=_LABEL_DNA_CACHE_TTL,
-                max_keys=_ANON_CACHE_MAX_KEYS,
-                max_value_bytes=_ANON_CACHE_MAX_VALUE_BYTES,
                 cost=identity["release_count"],
             )
         except Exception as exc:

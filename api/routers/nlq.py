@@ -45,7 +45,6 @@ logger = structlog.get_logger(__name__)
 
 router = APIRouter()
 _SUGGESTIONS_CACHE_TTL = 300  # 5 minutes
-_SUGGESTIONS_MAX_KEYS = 2_000  # about 1 KB each
 _DEFAULT_RATE_LIMIT = NLQConfig.rate_limit
 _nlq_config: NLQConfig = NLQConfig()
 _engine: NLQEngine | None = None
@@ -223,7 +222,6 @@ async def nlq_suggestions(
                 key=cache_key,
                 value=json.dumps(payload),
                 ttl=_SUGGESTIONS_CACHE_TTL,
-                max_keys=_SUGGESTIONS_MAX_KEYS,
             )
         except Exception as exc:
             record_cache_write_failure(CACHE_NLQ_SUGGESTIONS, exc)

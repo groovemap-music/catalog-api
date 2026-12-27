@@ -970,7 +970,7 @@ Full-text search across all entity types using PostgreSQL, with facet counts and
 
 **Query parameters:**
 
-- `q` (required) — Search query, 3 to 500 characters (the longest title the catalog stores, and the cap mcp-server already applies). A longer value is a `422`. A search that matches nothing is not cached; the rest share a budget of 1,000 cached answers of at most 32 KB each.
+- `q` (required) — Search query, 3 to 500 characters (the longest title the catalog stores, and the cap mcp-server already applies). A longer value is a `422`. A search that matches nothing is not cached; the rest share a budget of 800 cached answers of at most 32 KB each.
 - `types` — Comma-separated entity types to search (default: `artist,label,master,release`)
 - `genres` — Comma-separated genre filter
 - `media` — Repeated media family or medium id to filter release results (e.g. `?media=vinyl&media=optical_cd`). Ids come from the ADR 0007 canonical media taxonomy vendored in `common.media` (`family_ids()` / `medium_ids()`); an unrecognised id returns `400` listing the unknown id(s). Family and medium ids are OR-combined with each other and AND-combined with `genres`/`year_min`/`year_max`. Only release results carry media — the filter is a no-op for artist/label/master results.
@@ -1197,7 +1197,7 @@ Natural language query interface for the knowledge graph. Translates plain Engli
 | GET    | `/api/nlq/status`       | No            | —          | Check NLQ service availability                |
 | POST   | `/api/nlq/query`        | JWT or `nlq:query` token, unless cached | 10/min per user, else per address | Execute a natural language query (supports SSE streaming; personalized when a Bearer token is supplied) |
 
-**Suggestions parameters.** `pane` is one of `explore`, `trends`, `path`, `search`, `insights`, `genres`, `credits`, `fit`, `collection`, `wantlist`, `recommendations`, `gaps` (the panes graph-explorer ships); any other value is a `422`. `focus` and `focus_type` have no hard maximum, because graph-explorer sends the open node's name by itself and a catalog name may be long: a `focus` over 255 characters, or a `focus_type` over 32, is answered but never cached (only the first 120 characters of `focus` are used). Cached answers are keyed by a digest of `focus` and `focus_type` and share a budget of 2,000 keys.
+**Suggestions parameters.** `pane` is one of `explore`, `trends`, `path`, `search`, `insights`, `genres`, `credits`, `fit`, `collection`, `wantlist`, `recommendations`, `gaps` (the panes graph-explorer ships); any other value is a `422`. `focus` and `focus_type` have no hard maximum, because graph-explorer sends the open node's name by itself and a catalog name may be long: a `focus` over 255 characters, or a `focus_type` over 32, is answered but never cached (only the first 120 characters of `focus` are used). Cached answers are keyed by a digest of `focus` and `focus_type` and share a budget of 1,000 keys of at most 4 KB.
 
 **Who may run a query.** A delegated client may present an app token with the `nlq:query` scope instead of a session: the query is counted against the token owner's daily allowance and the global budget exactly as the owner's own login would be, with the same `429` and `Retry-After`. A revoked, unknown or unscoped app token gets `401`, even for a question the cache could answer. A query that reaches the model spends the operator's model budget, so
 `/api/nlq/query` answers an anonymous caller only from the public answer cache. An anonymous query that

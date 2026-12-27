@@ -59,8 +59,9 @@ async def test_a_valkey_error_propagates_for_the_callers_failure_handler() -> No
 
 
 def test_the_budgets() -> None:
-    assert cache_budget.DEFAULT_MAX_KEYS == 10_000
-    assert explore._STRATA_CACHE_MAX_KEYS == 100
+    assert cache_budget.DEFAULT_MAX_KEYS == 1_000
+    assert cache_budget.BUDGETS["strata"].max_keys == 30
+    assert explore._EXPAND_CACHE_MAX_KEYS == cache_budget.BUDGETS["expand"].max_keys
 
 
 @pytest.mark.asyncio

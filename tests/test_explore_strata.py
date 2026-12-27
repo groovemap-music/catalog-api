@@ -406,7 +406,7 @@ class TestCache:
         assert response.status_code == 200
         assert response.json()["root"]["name"] == "Root"
         reads["get_strata_catalog"].assert_awaited_once()
-        assert write_failure.call_args.args[0] == "strata"
+        assert {call.args[0] for call in write_failure.call_args_list} <= {"strata", "strata_personnel"}
 
     def test_an_entry_this_build_cannot_read_is_a_miss_and_is_rewritten(
         self, test_client: TestClient, reads: dict[str, AsyncMock], valkey_store: dict[str, str]

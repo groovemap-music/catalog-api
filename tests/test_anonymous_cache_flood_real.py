@@ -27,6 +27,8 @@ from starlette.requests import Request
 import api.login_throttle as throttle
 import api.queries.search_queries as search_queries
 import api.routers.nlq as nlq_router
+from api.cache_budget import BUDGETS, Budget
+from api.telemetry import CACHE_NLQ_SUGGESTIONS, CACHE_SEARCH
 from api.valkey_keys import valkey_key
 from tests.valkey_noeviction_services import (
     OPT_IN_ENV,
@@ -103,8 +105,7 @@ async def _search(real: aiovalkey.Valkey, q: str) -> dict[str, Any]:
         patch.object(search_queries, "_run_decade_facets", facet),
         patch.object(search_queries, "_run_media_facets", facet),
         patch.object(search_queries, "native_ids_for_pairs", aliases),
-        patch.object(search_queries, "_SEARCH_MAX_KEYS", SEARCH_KEYS),
-        patch.object(search_queries, "_SEARCH_MAX_VALUE_BYTES", SEARCH_VALUE_BYTES),
+        patch.dict(BUDGETS, {CACHE_SEARCH: Budget(SEARCH_KEYS, SEARCH_VALUE_BYTES)}),
     ):
         return await search_queries.execute_search(None, real, q, ["release"], [], None, None, 20, 0)
 
@@ -113,7 +114,7 @@ async def test_a_flood_of_distinct_anonymous_requests_leaves_sessions_working(re
     uncached: list[Any] = []
     with (
         patch.object(nlq_router, "_valkey", real),
-        patch.object(nlq_router, "_SUGGESTIONS_MAX_KEYS", SUGGESTION_KEYS),
+        patch.dict(BUDGETS, {CACHE_NLQ_SUGGESTIONS: Budget(SUGGESTION_KEYS, 4_096)}),
         patch("api.telemetry.record_cache_write_failure") as write_failure,
     ):
         for n in range(WALK):

@@ -29,7 +29,6 @@ _valkey: Any = None
 
 # Cache TTL for centrality and cluster results (1 hour — moderately expensive)
 # Both keys carry the caller's artist id, so these caches live under the shared key budget (gm-catalog-api-53q1).
-_ANON_CACHE_MAX_KEYS = 1_000
 _NETWORK_CACHE_TTL = 3600
 
 
@@ -151,7 +150,6 @@ async def artist_centrality(
                 key=cache_key,
                 value=json.dumps(response),
                 ttl=_NETWORK_CACHE_TTL,
-                max_keys=_ANON_CACHE_MAX_KEYS,
             )
         except Exception as exc:
             record_cache_write_failure(CACHE_NETWORK_CENTRALITY, exc)
@@ -215,7 +213,6 @@ async def artist_cluster(
                 key=cache_key,
                 value=json.dumps(response),
                 ttl=_NETWORK_CACHE_TTL,
-                max_keys=_ANON_CACHE_MAX_KEYS,
             )
         except Exception as exc:
             record_cache_write_failure(CACHE_NETWORK_CLUSTER, exc)
