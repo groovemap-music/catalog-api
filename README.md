@@ -87,7 +87,7 @@ The wheel installs these commands. Each is documented in the
 | --- | --- |
 | `catalog-api` | Start the API service (the container entry point) |
 | `catalog-setup` | Store the Discogs application credentials |
-| `catalog-admin-setup` | Create, promote, demote or list operators, and reset any account's password (`--reset-password` keeps the role) |
+| `catalog-admin-setup` | Create, promote, demote or list operators, reset any account's password (`--reset-password` keeps the role), and clear an account's sign-in lock (`--unlock`) |
 | `catalog-media-backfill` | Backfill `media` on synced collections and wantlists |
 | `catalog-identity-projection` | Project `gm_id` onto Neo4j nodes |
 | `catalog-identity-reattach` | Re-attach load-order-split catalog items |

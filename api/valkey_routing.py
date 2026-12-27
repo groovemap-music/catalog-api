@@ -65,9 +65,13 @@ CACHE_FAMILIES: Final[tuple[str, ...]] = (
 AUTH_FAMILIES: Final[tuple[str, ...]] = (
     "revoked:jti:",
     "password_changed:",
-    # Per-account failed-login throttle (api/login_throttle.py): evicting it would lift a lock.
+    # Failed-login throttle (api/login_throttle.py): evicting it would lift a lock, or lock the owner out of a
+    # known address.
     "login_lock:",
     "login_fail:",
+    "login_acct_lock:",
+    "login_acct_fail:",
+    "login_known:",
     "reset:",
     "2fa_challenge:",
     # The last accepted TOTP step (api/totp_replay.py): evicting it would let a used code be replayed.

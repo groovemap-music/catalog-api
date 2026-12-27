@@ -98,6 +98,20 @@ Two mutation checks confirmed the suite is not vacuous:
   anyway, fails scenarios 8 and 9.
 - Changing the fake's message to `"OOM command not allowed…"` fails scenarios 1–5.
 
+## The failed-login throttle's scripts (2026-12-26, gm-catalog-api-gkbw)
+
+`tests/test_login_throttle_real.py` runs in the same lane, on a throwaway Valkey only. The unit suite
+(`tests/test_login_throttle.py`) drives the sign-in routes against a Python mirror of the throttle's
+Lua scripts; this module runs the real scripts.
+
+| Scenario (test) | What it proves |
+|---|---|
+| `test_the_python_mirror_answers_like_the_real_scripts` | 1,500 random attempts, successes and waits from 13 addresses get the same answer (counted or locked, `Retry-After`) and leave the same counters and known addresses on the real server as on the mirror |
+| `test_a_distributed_attacker_gets_the_documented_guesses_an_hour` | One try a second from a new address every time reaches the password check 18 times in the first hour and 4 in the second |
+| `test_the_known_address_cap_matches_the_mirror` | The remember script keeps at most 50 addresses per account, drops stale and then longest-unused ones exactly as the mirror does, and keeps the hash's TTL |
+| `test_the_password_marker_gate_matches_the_mirror` | A sign-in whose credential was issued at or before the account's `password_changed` marker (it raced a password change) remembers no address, on the real server as on the mirror; one issued after it does |
+| `test_the_cli_unlock_clears_a_lock_the_real_script_set` | `catalog-admin-setup --unlock` clears an account-wide lock and a per-address lock the real script set; both addresses are counted again at once |
+
 ## Sessions end with the account's password or status (2026-12-26, gm-catalog-api-l620)
 
 `tests/test_session_end_real.py` runs in the same lane, on the same throwaway PostgreSQL and

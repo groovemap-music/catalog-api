@@ -50,7 +50,7 @@ class NoEvictionValkey:
 
         if self.full:
             raise OutOfMemoryError(OOM_MESSAGE)
-        return 1 if script == CLAIM_STEP_SCRIPT else [0, 1]
+        return 1 if script == CLAIM_STEP_SCRIPT else [0, 1, 1]
 
     def __getattr__(self, name: str) -> Any:
         attr = getattr(self._inner, name)

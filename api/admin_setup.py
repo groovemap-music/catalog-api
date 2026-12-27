@@ -1,9 +1,10 @@
-"""Operator CLI for accounts: create or promote an operator, reset a password, demote, list.
+"""Operator CLI for accounts: create or promote an operator, reset a password, demote, unlock sign-in, list.
 
 Usage:
     catalog-admin-setup --email admin@example.com            # create an operator, or promote an account
     catalog-admin-setup --reset-password user@example.com    # new password; roles stay as they are
     catalog-admin-setup --demote admin@example.com           # remove operator rights; the account stays
+    catalog-admin-setup --unlock user@example.com            # clear the account's failed-sign-in locks
     catalog-admin-setup --list
 
 ``--email`` and ``--reset-password`` prompt for the password. It may also come from the
@@ -17,6 +18,9 @@ change or reset through the API does: ``password_changed_at`` is set, every app 
 and the ``password_changed`` marker is stamped in Valkey (so the CLI needs the API's VALKEY_*
 settings). If Valkey cannot take the marker, nothing is changed. Granting operator rights is only
 ever ``--email``: ``--reset-password`` never touches ``is_admin`` (gm-catalog-api-l620).
+
+``--unlock`` clears every failed-sign-in lock and counter of an account (``api.login_throttle``) in the
+API's Valkey, account-wide and per address. It needs only the VALKEY_* settings and works for any email.
 """
 
 from __future__ import annotations
@@ -33,6 +37,7 @@ import valkey
 from common.config import get_secret, get_valkey_url, parse_postgres_host_port
 from valkey.exceptions import ValkeyError
 
+from api import login_throttle
 from api.admin_auth import longest_token_lifetime_seconds
 from api.auth import (
     REVOKE_APP_TOKENS_SQL,
@@ -81,11 +86,24 @@ class SessionRevoker:
     @classmethod
     def from_env(cls) -> SessionRevoker:
         """The Valkey the API uses (VALKEY_HOST, VALKEY_PORT, VALKEY_PASSWORD[_FILE], VALKEY_DB, VALKEY_TLS)."""
-        client = valkey.Valkey.from_url(get_valkey_url(), decode_responses=True, socket_connect_timeout=5, socket_timeout=5)
-        return cls(client=client, ttl_seconds=longest_token_lifetime_seconds(_jwt_expire_minutes()))
+        return cls(client=_valkey_from_env(), ttl_seconds=longest_token_lifetime_seconds(_jwt_expire_minutes()))
+
+    def clear_sign_in_locks(self, email: str) -> None:
+        """After a password write: clear the account's failed-sign-in locks, as ``--unlock`` does.
+
+        The write forgot every address the account signed in from, so a stranger holding the account-wide
+        lock would otherwise keep the owner out of the password the operator just set. Best effort: the
+        password is committed; a failure says how to finish by hand.
+        """
+        try:
+            _clear_sign_in_locks(self.client, email)
+        except (ValkeyError, OSError) as exc:
+            print(f"⚠️ Could not clear the sign-in locks ({type(exc).__name__}); run --unlock {email} if sign-in is refused.")
 
     def stamp(self, user_id: str) -> None:
+        """Stamp the marker, and forget the addresses the account signed in from, as the API's password write does."""
         self.client.setex(password_changed_key(user_id), self.ttl_seconds, password_changed_marker_value(credential_timestamp()))
+        self.client.delete(login_throttle.known_key(user_id))
 
 
 def _stamp_or_refuse(revoker: SessionRevoker, user_id: str) -> None:
@@ -148,6 +166,7 @@ def add_admin(conninfo: str, email: str, password: str, revoker: SessionRevoker)
                 message += " The account is deactivated, so it cannot sign in."
     if user_id is not None:
         _restamp(revoker, user_id)
+        revoker.clear_sign_in_locks(email)
     print(message)
 
 
@@ -169,6 +188,7 @@ def reset_password(conninfo: str, email: str, password: str, revoker: SessionRev
         user_id, is_admin, is_active = str(row[0]), bool(row[1]), bool(row[2])
         _write_password(cur, revoker, user_id, hashed)
     _restamp(revoker, user_id)
+    revoker.clear_sign_in_locks(email)
     role = "operator" if is_admin else "user"
     message = f"✅ Password for '{email}' reset (role unchanged: {role}); every session and app token of the account was revoked."
     if not is_active:
@@ -192,6 +212,40 @@ def demote_admin(conninfo: str, email: str) -> None:
     print(f"✅ '{email}' is no longer an operator.")
     if remaining is not None and int(remaining[0]) == 0:
         print("⚠️ No active operator accounts remain; create one with --email.")
+
+
+def _valkey_from_env() -> Any:
+    """The Valkey the API uses (VALKEY_HOST, VALKEY_PORT, VALKEY_PASSWORD[_FILE], VALKEY_DB, VALKEY_TLS)."""
+    return valkey.Valkey.from_url(get_valkey_url(), decode_responses=True, socket_connect_timeout=5, socket_timeout=5)
+
+
+def _clear_sign_in_locks(client: Any, email: str) -> int:
+    """Delete every failed-sign-in lock and counter key of ``email``; returns how many there were."""
+    exact, patterns = login_throttle.unlock_targets(email)
+    keys = list(exact)
+    for pattern in patterns:
+        keys.extend(client.scan_iter(match=pattern, count=500))
+    return int(client.delete(*keys))
+
+
+def unlock_sign_in(client: Any, email: str) -> int:
+    """Clear every failed-sign-in lock and counter of ``email``: account-wide and for each address.
+
+    The addresses the account signed in from stay known (they are not a lock). Returns how many keys were
+    removed. Nothing is read from PostgreSQL, so an unknown email is cleared the same way (it has nothing).
+    """
+    try:
+        removed = _clear_sign_in_locks(client, email)
+    except (ValkeyError, OSError) as exc:
+        raise AdminSetupError(
+            f"Could not reach Valkey to clear the sign-in lock ({type(exc).__name__}); nothing was changed. "
+            "Run this where the API's VALKEY_* settings apply."
+        ) from exc
+    if removed:
+        print(f"✅ Sign-in for '{email.strip().lower()}' unlocked; {removed} lock and counter keys removed.")
+    else:
+        print(f"✅ '{email.strip().lower()}' had no sign-in lock or failure count.")
+    return removed
 
 
 def list_admins(conninfo: str) -> None:
@@ -229,19 +283,28 @@ def main() -> None:
     """Entry point for the catalog-admin-setup CLI tool."""
     parser = argparse.ArgumentParser(
         prog="catalog-admin-setup",
-        description="Manage catalog-api accounts: operators, password resets.",
+        description="Manage catalog-api accounts: operators, password resets, sign-in locks.",
     )
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--email", metavar="EMAIL", help="Create an operator account, or promote an existing account to operator; sets its password")
     action.add_argument("--reset-password", metavar="EMAIL", help="Set a new password for an existing account; its roles stay unchanged")
     action.add_argument("--demote", metavar="EMAIL", help="Remove operator rights from an account")
+    action.add_argument("--unlock", metavar="EMAIL", help="Clear the account's failed-sign-in locks (every address)")
     action.add_argument("--list", action="store_true", help="List existing operator accounts")
 
     args = parser.parse_args()
 
-    if not (args.list or args.email or args.reset_password or args.demote):
+    if not (args.list or args.email or args.reset_password or args.demote or args.unlock):
         parser.print_help()
         sys.exit(1)
+
+    if args.unlock:
+        try:
+            unlock_sign_in(_valkey_from_env(), args.unlock)
+        except AdminSetupError as exc:
+            print(f"❌ {exc}.")
+            sys.exit(1)
+        return
 
     conninfo = _build_conninfo()
 

@@ -23,6 +23,7 @@ OTHER_LANES = {
     "tests/test_valkey_noeviction_real.py": "needs a real noeviction Valkey: scripts/test-integration-valkey.sh (just integration-valkey)",
     "tests/test_valkey_cache_isolation_real.py": "needs a real noeviction and a real allkeys-lru Valkey: scripts/test-integration-valkey.sh (just integration-valkey)",
     "tests/test_session_end_real.py": "needs a real Valkey beside PostgreSQL: scripts/test-integration-valkey.sh (just integration-valkey)",
+    "tests/test_login_throttle_real.py": "runs the login throttle's Lua on a real Valkey: scripts/test-integration-valkey.sh (just integration-valkey)",
 }
 
 

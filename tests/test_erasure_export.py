@@ -196,6 +196,8 @@ class TestErasureProcedure:
             f"sync:lock:{TEST_USER_ID}",
             f"sync:cooldown:{TEST_USER_ID}",
             f"totp:last_step:{TEST_USER_ID}",
+            # The addresses the account signed in from (api/login_throttle.py).
+            f"login_known:{TEST_USER_ID}",
         }
 
     def test_every_session_of_the_account_ends_not_only_the_callers(

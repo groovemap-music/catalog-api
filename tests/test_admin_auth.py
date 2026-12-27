@@ -12,8 +12,8 @@ import pytest
 from fastapi import HTTPException
 from fastapi.security import HTTPAuthorizationCredentials
 
-from api.admin_auth import create_admin_token, verify_admin_password
-from api.auth import _hash_password
+from api.admin_auth import create_admin_token
+from api.auth import _hash_password, verify_password
 from api.dependencies import require_admin
 
 
@@ -83,17 +83,22 @@ class TestCreateAdminToken:
 
 
 class TestVerifyAdminPassword:
-    def test_correct_password(self) -> None:
-        hashed = _hash_password("securepassword123")
-        assert verify_admin_password("securepassword123", hashed) is True
+    """Admin login checks the password with the same off-loop helper as user login."""
 
-    def test_wrong_password(self) -> None:
+    @pytest.mark.asyncio
+    async def test_correct_password(self) -> None:
         hashed = _hash_password("securepassword123")
-        assert verify_admin_password("wrongpassword", hashed) is False
+        assert await verify_password("securepassword123", hashed) is True
 
-    def test_empty_password(self) -> None:
+    @pytest.mark.asyncio
+    async def test_wrong_password(self) -> None:
         hashed = _hash_password("securepassword123")
-        assert verify_admin_password("", hashed) is False
+        assert await verify_password("wrongpassword", hashed) is False
+
+    @pytest.mark.asyncio
+    async def test_empty_password(self) -> None:
+        hashed = _hash_password("securepassword123")
+        assert await verify_password("", hashed) is False
 
 
 class TestRequireAdmin:

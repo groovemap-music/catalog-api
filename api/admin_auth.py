@@ -1,6 +1,6 @@
 """Admin authentication utilities.
 
-Handles admin-specific JWT creation and password verification.
+Handles admin-specific JWT creation. Admin passwords are checked with ``api.auth.verify_password``, off the event loop.
 Admin tokens include "type": "admin" claim and use "admin:" jti prefix
 to maintain complete isolation from Discogs user tokens.
 """
@@ -13,7 +13,7 @@ import json
 import secrets
 from datetime import UTC, datetime, timedelta
 
-from api.auth import _verify_password, b64url_encode, credential_timestamp
+from api.auth import b64url_encode, credential_timestamp
 from api.valkey_keys import REVOKED_FALLBACK_TTL_SECONDS
 
 
@@ -60,8 +60,3 @@ def create_admin_token(
     signing_input = f"{header}.{body}".encode("ascii")
     signature = b64url_encode(hmac.new(jwt_secret.encode("utf-8"), signing_input, hashlib.sha256).digest())
     return f"{header}.{body}.{signature}", expire_minutes * 60
-
-
-def verify_admin_password(plain_password: str, hashed_password: str) -> bool:
-    """Verify an admin password against its PBKDF2-SHA256 hash."""
-    return _verify_password(plain_password, hashed_password)

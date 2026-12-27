@@ -19,8 +19,6 @@ from api.auth import (
     _DUMMY_HASH,
     REVOKE_APP_TOKENS_SQL,
     SET_PASSWORD_SQL,
-    _hash_password,
-    _verify_password,
     create_challenge_token,
     credential_timestamp,
     decrypt_totp_secret,
@@ -28,10 +26,12 @@ from api.auth import (
     generate_recovery_codes,
     generate_totp_secret,
     get_totp_encryption_key,
+    hash_password,
     hash_recovery_code,
     password_changed_key,
     password_changed_marker_value,
     rehash_if_outdated,
+    verify_password,
 )
 from api.config import ApiConfig
 from api.dependencies import JwtKind, validate_token
@@ -128,7 +128,7 @@ async def register(request: Request, body: RegisterRequest) -> JSONResponse:  # 
             detail="Service not ready",
         )
 
-    hashed_password = _hash_password(body.password)
+    hashed_password = await hash_password(body.password)
 
     try:
         async with _pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
@@ -173,8 +173,11 @@ async def register(request: Request, body: RegisterRequest) -> JSONResponse:  # 
 _SIGN_IN_RACED_DETAIL = "The account's password or status changed while you were signing in; please sign in again"
 
 
-async def _issue_access_token(user_id: str, email: str, issued_at: float | None) -> tuple[str, int]:
+async def _issue_access_token(user_id: str, email: str, issued_at: float | None, *, address: str) -> tuple[str, int]:
     """Mint an access token and prove it will be accepted before handing it out.
+
+    Once it will be, ``address`` is remembered as one the account signs in from (``api.login_throttle``): only
+    a finished sign-in, second factor included, exempts an address from the account-wide lock.
 
     Every request checks a token's revocation state in Valkey (``validate_token``), and refuses when it
     cannot. With Valkey unreachable, sign-in used to answer 200 with a token that every later request
@@ -210,12 +213,13 @@ async def _issue_access_token(user_id: str, email: str, issued_at: float | None)
             event="❌ Valkey cannot verify sessions; refusing to issue a token it would reject",
             user_id=user_id,
         ) from exc
+    await login_throttle.remember_address(_valkey, user_id, address, issued_at)
     return access_token, expires_in
 
 
 @router.post("/api/auth/login")
 @limiter.limit("5/minute")
-async def login(request: Request, body: LoginRequest) -> JSONResponse:  # noqa: ARG001
+async def login(request: Request, body: LoginRequest) -> JSONResponse:
     """Authenticate and receive a JWT access token."""
     if _pool is None or _config is None:
         raise HTTPException(
@@ -224,15 +228,11 @@ async def login(request: Request, body: LoginRequest) -> JSONResponse:  # noqa: 
         )
 
     # Stamped BEFORE the password is read, and used as the `iat` of whatever
-    # credential this login mints. _verify_password is deliberately slow
-    # (PBKDF2, 100k iterations); a password change committing inside that window
+    # credential this login mints. The password check is deliberately slow
+    # (PBKDF2, 600k iterations, on the hashing pool); a password change committing inside that window
     # must invalidate this login, which the `iat <= password_changed` predicate
     # can only see if `iat` predates the marker.
     credential_issued_at = credential_timestamp()
-
-    # Per-account backoff, before any database or hashing work. Keyed on the submitted email, so an unknown
-    # account is answered exactly like a real one.
-    await login_throttle.reserve_attempt(_valkey, body.email)
 
     async with _pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
         await execute_sql(
@@ -242,16 +242,22 @@ async def login(request: Request, body: LoginRequest) -> JSONResponse:  # noqa: 
         )
         user = await cur.fetchone()
 
+    # Backoff per account and client address, plus account-wide for addresses the account never signed in from,
+    # before any hashing work. Keyed on the submitted email, so an unknown account is answered exactly like a
+    # real one. The address is the proxy-trusted one (api/login_throttle.py).
+    address = login_throttle.client_address(request)
+    counted_account = await login_throttle.reserve_attempt(_valkey, body.email, address, str(user["id"]) if user else None)
+
     # H4: Constant-time check to prevent user enumeration via timing
     if user is None:
-        _verify_password(body.password, _DUMMY_HASH)  # consume same time as real verify
+        await verify_password(body.password, _DUMMY_HASH)  # consume same time as real verify
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Incorrect email or password",
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    password_ok = _verify_password(body.password, user["hashed_password"])
+    password_ok = await verify_password(body.password, user["hashed_password"])
     if not password_ok or not user["is_active"]:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -259,7 +265,7 @@ async def login(request: Request, body: LoginRequest) -> JSONResponse:  # noqa: 
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    await login_throttle.reset(_valkey, body.email)
+    await login_throttle.record_success(_valkey, body.email, address, counted_account=counted_account)
     await rehash_if_outdated(_pool, str(user["id"]), body.password, user["hashed_password"])
 
     # If TOTP 2FA is enabled, return a challenge instead of an access token
@@ -290,7 +296,7 @@ async def login(request: Request, body: LoginRequest) -> JSONResponse:  # noqa: 
             }
         )
 
-    access_token, expires_in = await _issue_access_token(str(user["id"]), user["email"], credential_issued_at)
+    access_token, expires_in = await _issue_access_token(str(user["id"]), user["email"], credential_issued_at, address=address)
     logger.info("✅ User logged in", user_id=str(user["id"]))
 
     return JSONResponse(
@@ -437,7 +443,7 @@ async def _write_password_changed_marker(user_id: str) -> None:
     )
 
 
-async def _commit_password_change(user_id: str, hashed_password: str, *, operation: str, reset_token_key: str | None = None) -> None:
+async def _commit_password_change(user_id: str, hashed_password: str, *, operation: str, address: str, reset_token_key: str | None = None) -> None:
     """Change the password, revoke app tokens and invalidate sessions — all or nothing.
 
     The ``password_changed`` marker used to be written AFTER the Postgres
@@ -461,6 +467,12 @@ async def _commit_password_change(user_id: str, hashed_password: str, *, operati
 
     If the commit itself fails after step 2, sessions are invalidated without a
     password change — the fail-safe direction (users sign in again).
+
+    The account's known sign-in addresses (``api.login_throttle``) are forgotten with the old password, and
+    then ``address``, the caller's, is remembered: they have just proven the current password (change) or
+    control of the mailbox (reset), and without it a stranger holding the account-wide sign-in lock would
+    keep the owner out of the password they just set. The account-wide failure count is left as it is, so
+    the change hands a stranger no fresh allowance.
     """
     if _pool is None or _valkey is None:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Service not ready")
@@ -481,12 +493,16 @@ async def _commit_password_change(user_id: str, hashed_password: str, *, operati
                 user_id=user_id,
             ):
                 await _write_password_changed_marker(user_id)
+                # Addresses that signed in with the old password are strangers to the new one (api/login_throttle.py).
+                await _valkey.delete(login_throttle.known_key(user_id))
             # Atomically consume the token to prevent concurrent reuse (TOCTOU).
             if reset_token_key is not None and not await _valkey.getdel(reset_token_key):
                 raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid or expired reset token")
 
     try:
         await _write_password_changed_marker(user_id)
+        # A sign-in that read the old hash during the commit may have remembered its address again.
+        await _valkey.delete(login_throttle.known_key(user_id))
     except ValkeyError as exc:
         logger.warning(
             "⚠️ Post-commit password_changed re-stamp failed; pre-commit marker still revokes prior sessions",
@@ -495,6 +511,8 @@ async def _commit_password_change(user_id: str, hashed_password: str, *, operati
             error_type=type(exc).__name__,
             error=str(exc),
         )
+    # Stamped after the re-stamp, so the remember script's password_changed gate lets it through.
+    await login_throttle.remember_address(_valkey, user_id, address, credential_timestamp())
 
 
 @router.post("/api/auth/reset-request")
@@ -526,7 +544,7 @@ async def reset_request(request: Request, body: ResetRequestModel, background_ta
 
 @router.post("/api/auth/reset-confirm")
 @limiter.limit("5/minute")
-async def reset_confirm(request: Request, body: ResetConfirmModel) -> JSONResponse:  # noqa: ARG001
+async def reset_confirm(request: Request, body: ResetConfirmModel) -> JSONResponse:
     """Confirm a password reset with a valid token and new password."""
     if _pool is None or _valkey is None or _config is None:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Service not ready")
@@ -541,9 +559,11 @@ async def reset_confirm(request: Request, body: ResetConfirmModel) -> JSONRespon
 
     token_data = json.loads(raw)
     user_id = token_data["user_id"]
-    hashed_password = _hash_password(body.new_password)
+    hashed_password = await hash_password(body.new_password)
 
-    await _commit_password_change(user_id, hashed_password, operation="reset_confirm", reset_token_key=token_key)
+    await _commit_password_change(
+        user_id, hashed_password, operation="reset_confirm", address=login_throttle.client_address(request), reset_token_key=token_key
+    )
 
     logger.info("✅ Password reset completed", user_id=user_id)
     return JSONResponse(content={"message": "Password has been reset"})
@@ -552,7 +572,7 @@ async def reset_confirm(request: Request, body: ResetConfirmModel) -> JSONRespon
 @router.post("/api/auth/change-password")
 @limiter.limit("5/minute")
 async def change_password(
-    request: Request,  # noqa: ARG001
+    request: Request,
     current_user: Annotated[dict[str, Any], Depends(_require_user)],
     body: ChangePasswordRequest,
 ) -> JSONResponse:
@@ -573,13 +593,13 @@ async def change_password(
     if not user:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
 
-    if not _verify_password(body.current_password, user["hashed_password"]):
+    if not await verify_password(body.current_password, user["hashed_password"]):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Incorrect current password")
 
-    hashed_password = _hash_password(body.new_password)
+    hashed_password = await hash_password(body.new_password)
 
     # Same all-or-nothing ordering as reset-confirm (see _commit_password_change).
-    await _commit_password_change(str(user_id), hashed_password, operation="change_password")
+    await _commit_password_change(str(user_id), hashed_password, operation="change_password", address=login_throttle.client_address(request))
 
     logger.info("✅ Password changed", user_id=user_id)
     return JSONResponse(content={"message": "Password has been changed"})
@@ -724,7 +744,7 @@ async def twofa_confirm(
 
 @router.post("/api/auth/2fa/verify")
 @limiter.limit("10/minute")
-async def twofa_verify(request: Request, body: TwoFactorVerifyModel) -> JSONResponse:  # noqa: ARG001
+async def twofa_verify(request: Request, body: TwoFactorVerifyModel) -> JSONResponse:
     """Verify a TOTP code during login using a challenge token."""
     if _pool is None or _config is None or _valkey is None:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Service not ready")
@@ -769,7 +789,7 @@ async def twofa_verify(request: Request, body: TwoFactorVerifyModel) -> JSONResp
     # Issue access token, stamped with the CHALLENGE's iat: the credential this
     # token derives from is the password proven at login, so a password change
     # after that moment must invalidate it too.
-    access_token, expires_in = await _issue_access_token(user_id, email, payload.get("iat"))
+    access_token, expires_in = await _issue_access_token(user_id, email, payload.get("iat"), address=login_throttle.client_address(request))
     logger.info("✅ 2FA verification successful", user_id=user_id)
     return JSONResponse(
         content={
@@ -782,7 +802,7 @@ async def twofa_verify(request: Request, body: TwoFactorVerifyModel) -> JSONResp
 
 @router.post("/api/auth/2fa/recovery")
 @limiter.limit("5/minute")
-async def twofa_recovery(request: Request, body: TwoFactorRecoveryModel) -> JSONResponse:  # noqa: ARG001
+async def twofa_recovery(request: Request, body: TwoFactorRecoveryModel) -> JSONResponse:
     """Use a recovery code to complete 2FA login."""
     if _pool is None or _config is None or _valkey is None:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Service not ready")
@@ -860,7 +880,7 @@ async def twofa_recovery(request: Request, body: TwoFactorRecoveryModel) -> JSON
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Challenge expired or already used")
 
     # Issue access token, stamped with the CHALLENGE's iat (see twofa_verify).
-    access_token, expires_in = await _issue_access_token(user_id, email, payload.get("iat"))
+    access_token, expires_in = await _issue_access_token(user_id, email, payload.get("iat"), address=login_throttle.client_address(request))
     logger.info("✅ 2FA recovery code used", user_id=user_id, remaining_codes=len(remaining))
 
     content: dict[str, Any] = {
@@ -898,7 +918,7 @@ async def twofa_disable(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
 
     # Verify password
-    if not _verify_password(body.password, user["hashed_password"]):
+    if not await verify_password(body.password, user["hashed_password"]):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Incorrect password")
 
     # Verify TOTP code

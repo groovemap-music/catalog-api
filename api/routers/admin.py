@@ -17,9 +17,9 @@ from psycopg.rows import dict_row
 from pydantic import AwareDatetime
 
 from api import login_throttle
-from api.admin_auth import create_admin_token, verify_admin_password
+from api.admin_auth import create_admin_token
 from api.audit_log import record_audit_entry
-from api.auth import _DUMMY_HASH, _verify_password, credential_timestamp, rehash_if_outdated
+from api.auth import _DUMMY_HASH, credential_timestamp, rehash_if_outdated, verify_password
 from api.catalog_contract import (
     DATA_TYPES,
     MUSICBRAINZ_DATA_TYPES,
@@ -106,14 +106,13 @@ def configure(pool: Any, valkey: Any, config: ApiConfig, neo4j_driver: Any = Non
 
 @router.post("/api/admin/auth/login")
 @limiter.limit("5/minute")
-async def admin_login(request: Request, body: AdminLoginRequest) -> JSONResponse:  # noqa: ARG001
+async def admin_login(request: Request, body: AdminLoginRequest) -> JSONResponse:
     """Authenticate an admin and return a JWT."""
     if _pool is None or _config is None:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Service not ready")
 
     # Stamped before the password is read, so a password change committing during the check revokes this token.
     credential_issued_at = credential_timestamp()
-    await login_throttle.reserve_attempt(_valkey, body.email)
 
     async with _pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
         await cur.execute(
@@ -122,18 +121,22 @@ async def admin_login(request: Request, body: AdminLoginRequest) -> JSONResponse
         )
         admin = await cur.fetchone()
 
+    # The same throttle as user sign-in: per account and proxy-trusted address, account-wide for new addresses.
+    address = login_throttle.client_address(request)
+    counted_account = await login_throttle.reserve_attempt(_valkey, body.email, address, str(admin["id"]) if admin else None)
+
     # Constant-time check to prevent enumeration via timing
     if admin is None:
-        _verify_password(body.password, _DUMMY_HASH)
+        await verify_password(body.password, _DUMMY_HASH)
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Incorrect email or password")
 
     # Always verify password before checking is_active to prevent timing oracle
-    password_ok = verify_admin_password(body.password, admin["hashed_password"])
+    password_ok = await verify_password(body.password, admin["hashed_password"])
     if not password_ok or not admin["is_active"]:
         await record_audit_entry(pool=_pool, admin_id=str(admin["id"]), action="admin.login", target=body.email, details={"success": False})
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Incorrect email or password")
 
-    await login_throttle.reset(_valkey, body.email)
+    await login_throttle.record_success(_valkey, body.email, address, counted_account=counted_account)
     await rehash_if_outdated(_pool, str(admin["id"]), body.password, admin["hashed_password"])
 
     if not admin.get("is_admin"):
@@ -165,6 +168,8 @@ async def admin_login(request: Request, body: AdminLoginRequest) -> JSONResponse
         await reset_totp_failures(_pool, admin_id)
 
     access_token, expires_in = create_admin_token(str(admin["id"]), admin["email"], _config.jwt_secret_key, issued_at=credential_issued_at)
+    # Signed in: password, operator rights and second factor all proven.
+    await login_throttle.remember_address(_valkey, str(admin["id"]), address, credential_issued_at)
     logger.info("✅ Admin logged in", user_id=str(admin["id"]))
     await record_audit_entry(pool=_pool, admin_id=str(admin["id"]), action="admin.login", target=body.email, details={"success": True})
 
