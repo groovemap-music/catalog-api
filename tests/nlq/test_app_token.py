@@ -157,3 +157,16 @@ async def test_the_engine_offers_collection_tools_only_with_personal_tools(perso
 
     offered = {t["name"] for t in client.messages.create.call_args.kwargs["tools"]}
     assert bool(offered & personal_names) is expect_personal
+
+
+def test_a_refused_reply_reaches_a_token_caller_as_refused(test_client: TestClient, engine: MagicMock, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
+    """The model declining is reported as an outcome, the same for a token as for a login."""
+    from api.nlq.engine import OUTCOME_REFUSED, NLQResult
+
+    _install(monkeypatch, _row(["nlq:query"]))
+    engine.run.return_value = NLQResult(summary="I can't help with that.", entities=[], tools_used=[], outcome=OUTCOME_REFUSED)
+
+    response = test_client.post("/api/nlq/query", json=QUERY, headers=HEADERS)
+
+    assert response.status_code == 200
+    assert response.json()["outcome"] == OUTCOME_REFUSED
