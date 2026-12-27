@@ -702,14 +702,22 @@ class TestSyncLockAgainstRealValkey:
 
     @pytest.mark.asyncio
     async def test_rejected_cooldown_keeps_the_started_sync_and_releases_the_lock(
-        self, http: httpx.AsyncClient, valkey: Any, filler: ValkeyFiller, pool: AsyncPostgreSQLPool, wire: Any
+        self,
+        http: httpx.AsyncClient,
+        valkey: Any,
+        filler: ValkeyFiller,
+        pool: AsyncPostgreSQLPool,
+        wire: Any,
+        config: ApiConfig,
     ) -> None:
         # POST /api/sync refuses with 409 before the lock unless a Discogs account is linked.
+        oauth_key = get_oauth_encryption_key(config.encryption_master_key)
+        assert oauth_key is not None
         async with pool.connection() as conn, conn.cursor() as cur:
             await cur.execute(
                 "INSERT INTO oauth_tokens (user_id, provider, access_token, access_secret, provider_username, provider_user_id)"
-                " VALUES (%s, 'discogs', 'enc-token', 'enc-secret', 'crate-digger', '1')",
-                (TEST_USER_ID,),
+                " VALUES (%s, 'discogs', %s, %s, 'crate-digger', '1')",
+                (TEST_USER_ID, encrypt_oauth_token("test-token", oauth_key), encrypt_oauth_token("test-secret", oauth_key)),
             )
         proxy = FillAfterWrites(valkey, filler, after=1)  # lock SET NX accepted, then full
         wire(proxy)
