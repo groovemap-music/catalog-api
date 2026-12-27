@@ -17,6 +17,7 @@ from __future__ import annotations
 from collections.abc import Collection, Mapping
 from typing import Final
 
+from api.queries.removed import cypher as with_removed
 from api.rarity.core import ReleaseContext
 
 
@@ -46,18 +47,19 @@ PRESSING_WEIGHT: Final[float] = 0.25
 # Discogs master ID zero (string or numeric) means no master. Reject it before
 # expanding siblings: legacy imports otherwise turn it into a graph-wide hub.
 # The `UNWIND $ids` page scoping is the chunking contract documented in
-# api/queries/rarity_queries.py — do not reintroduce a bare `MATCH (r:Release)` here.
-PRESSING_QUERY: Final[str] = """
+# api/queries/rarity_queries.py — do not reintroduce a bare `MATCH (r:Release)` here. A sibling Discogs removed is not
+# another pressing (docs/removed-records.md).
+PRESSING_QUERY: Final[str] = with_removed("""
 UNWIND $ids AS rid
 MATCH (r:Release {id: rid})
 OPTIONAL MATCH (r)-[:DERIVED_FROM]->(m:Master)
 WHERE NOT m.id IN ['0', 0]
 OPTIONAL MATCH (m)<-[:DERIVED_FROM]-(sibling:Release)
-WHERE sibling <> r
+WHERE sibling <> r AND LIVE(sibling)
 WITH r, m, count(DISTINCT sibling) AS sibling_count
 WITH r, CASE WHEN m IS NULL THEN 0 ELSE sibling_count + 1 END AS pressing_count
 RETURN r.id AS release_id, pressing_count
-"""
+""")
 
 
 def compute_pressing_scarcity_score(pressing_count: int) -> float:

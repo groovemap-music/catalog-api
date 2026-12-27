@@ -69,7 +69,7 @@ class TestAutocompleteEndpoint:
         import api.routers.explore as explore_module
 
         sample = [{"id": "1", "name": "Cached", "score": 1.0}]
-        cache_key = ("cached", "artist", 10)
+        cache_key = explore_module._get_cache_key("cached", "artist", 10)
         explore_module._autocomplete_cache[cache_key] = sample
         try:
             response = test_client.get("/api/autocomplete?q=cached&type=artist&limit=10")
@@ -77,6 +77,25 @@ class TestAutocompleteEndpoint:
             assert response.json()["results"] == sample
         finally:
             explore_module._autocomplete_cache.pop(cache_key, None)
+
+    def test_a_new_import_state_misses_the_in_process_cache(self, test_client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A record that returned to Discogs shows up in autocomplete after the next import, without a restart."""
+        import api.import_cache as import_cache
+        import api.routers.explore as explore_module
+
+        monkeypatch.setattr(import_cache, "_observed_state", "1|removed-1")
+        stale_key = explore_module._get_cache_key("returned", "artist", 10)
+        explore_module._autocomplete_cache[stale_key] = []  # cached while the artist was removed
+        fresh = [{"id": "7", "name": "Returned", "score": 1.0}]
+        try:
+            monkeypatch.setattr(import_cache, "_observed_state", "2|removed-1")
+            with patch.dict("api.routers.explore.AUTOCOMPLETE_DISPATCH", {"artist": AsyncMock(return_value=fresh)}):
+                response = test_client.get("/api/autocomplete?q=returned&type=artist&limit=10")
+            assert response.status_code == 200
+            assert response.json()["results"] == fresh
+        finally:
+            explore_module._autocomplete_cache.pop(stale_key, None)
+            explore_module._autocomplete_cache.pop(explore_module._get_cache_key("returned", "artist", 10), None)
 
 
 class TestExploreEndpoint:
@@ -191,13 +210,18 @@ class TestExpandEndpoint:
         assert "children" in data
         assert "total" in data
 
+    # ``rows`` is what the page read returns when asked for one row past the page; ``children`` what is shown.
     @pytest.mark.parametrize(
-        ("limit", "offset", "children", "total", "has_more"),
+        ("limit", "offset", "rows", "children", "total", "has_more"),
         [
-            (50, 0, [{"id": "1"}, {"id": "2"}], 2, False),
-            (1, 0, [{"id": "1"}], 2, True),
-            (1, 1, [{"id": "2"}], 2, False),
-            (25, 50, [], 50, False),
+            (50, 0, [{"id": "1"}, {"id": "2"}], [{"id": "1"}, {"id": "2"}], 2, False),
+            (1, 0, [{"id": "1"}, {"id": "2"}], [{"id": "1"}], 2, True),
+            (1, 1, [{"id": "2"}], [{"id": "2"}], 2, False),
+            (25, 50, [], [], 50, False),
+            # A stored total too high (it still counts records Discogs removed, docs/removed-records.md) never
+            # promises a next page that is empty: has_more follows the rows, not the total.
+            (1, 1, [{"id": "2"}], [{"id": "2"}], 10, False),
+            (2, 0, [{"id": "1"}], [{"id": "1"}], 10, False),
         ],
     )
     def test_expand_pagination_contract(
@@ -205,11 +229,12 @@ class TestExpandEndpoint:
         test_client: TestClient,
         limit: int,
         offset: int,
+        rows: list[dict[str, str]],
         children: list[dict[str, str]],
         total: int,
         has_more: bool,
     ) -> None:
-        mock_query = AsyncMock(return_value=children)
+        mock_query = AsyncMock(return_value=rows)
         mock_count = AsyncMock(return_value=total)
         with (
             patch.dict("api.routers.explore.EXPAND_DISPATCH", {"artist": {"releases": mock_query}}),
@@ -225,7 +250,7 @@ class TestExpandEndpoint:
             "limit": limit,
             "has_more": has_more,
         }
-        mock_query.assert_awaited_once_with(ANY, "artist-1", limit, offset, before_year=None)
+        mock_query.assert_awaited_once_with(ANY, "artist-1", limit + 1, offset, before_year=None)
         mock_count.assert_awaited_once_with(ANY, "artist-1", before_year=None)
 
     def test_expand_invalid_type(self, test_client: TestClient) -> None:
@@ -949,6 +974,31 @@ class TestPathEndpoint:
         assert data["length"] is None
         assert data["path"] == []
 
+    def test_a_removed_label_picked_by_id_is_a_404_that_says_so(self, test_client: TestClient) -> None:
+        """Not "no path": that would read as a fact about the music (docs/removed-records.md)."""
+        gone = {"id": "L9", "name": "Gone", "removed_from_discogs": True, "removed_in_dump": "20260901"}
+        path = AsyncMock()
+        with (
+            patch("api.routers.explore.EXPLORE_DISPATCH", {"label": AsyncMock(side_effect=[gone, {"id": "L1", "name": "Live"}])}),
+            patch("api.routers.explore.find_shortest_path", path),
+        ):
+            response = test_client.get("/api/path?from_name=Gone&from_type=label&from_id=L9&to_name=Live&to_type=label&to_id=L1")
+        assert response.status_code == 404
+        assert response.json() == {"error": "Label 'Gone' was removed from Discogs", "removed_from_discogs": True, "removed_in_dump": "20260901"}
+        path.assert_not_awaited()
+
+    def test_an_endpoint_the_search_finds_removed_is_a_404_that_says_so(self, test_client: TestClient) -> None:
+        from api.queries.neo4j_queries import PathEndpointRemovedError
+
+        with (
+            patch("api.routers.explore.EXPLORE_DISPATCH", {"artist": AsyncMock(side_effect=[{"id": 1, "name": "A"}, {"id": 2, "name": "B"}])}),
+            patch("api.routers.explore.find_shortest_path", AsyncMock(side_effect=PathEndpointRemovedError("2"))),
+        ):
+            response = test_client.get("/api/path?from_name=A&from_type=artist&to_name=B&to_type=artist")
+        assert response.status_code == 404
+        assert response.json()["removed_from_discogs"] is True
+        assert response.json()["error"] == "Artist 'B' was removed from Discogs"
+
     def test_path_from_entity_not_found_404(self, test_client: TestClient) -> None:
         with patch("api.routers.explore.EXPLORE_DISPATCH", {"artist": AsyncMock(return_value=None)}):
             response = test_client.get("/api/path?from_name=Nobody&from_type=artist&to_name=Daft+Punk&to_type=artist")
@@ -1020,7 +1070,7 @@ class TestExpandBeforeYearEndpoint:
         ):
             response = test_client.get("/api/expand?node_id=Radiohead&type=artist&category=releases&before_year=1997")
         assert response.status_code == 200
-        mock_query.assert_called_once_with(ANY, "Radiohead", 50, 0, before_year=1997)
+        mock_query.assert_called_once_with(ANY, "Radiohead", 51, 0, before_year=1997)
         mock_count.assert_called_once_with(ANY, "Radiohead", before_year=1997)
 
     def test_expand_without_before_year(self, test_client: TestClient) -> None:
@@ -1032,7 +1082,7 @@ class TestExpandBeforeYearEndpoint:
         ):
             response = test_client.get("/api/expand?node_id=Radiohead&type=artist&category=releases")
         assert response.status_code == 200
-        mock_query.assert_called_once_with(ANY, "Radiohead", 50, 0, before_year=None)
+        mock_query.assert_called_once_with(ANY, "Radiohead", 51, 0, before_year=None)
         mock_count.assert_called_once_with(ANY, "Radiohead", before_year=None)
 
     def test_expand_before_year_validation_too_low(self, test_client: TestClient) -> None:

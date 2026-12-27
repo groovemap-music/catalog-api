@@ -25,6 +25,7 @@ flowchart TD
 - [Prototype baselines and serving proposal](prototypes/README.md)
 - [CrateFit item-in-hand fit profile](cratefit.md)
 - [Catalogue identifiers, credits, and country](catalog-identifiers.md)
+- [Records Discogs removed](removed-records.md)
 - [Usage examples](usage-examples.md)
 - [Logging](logging-guide.md)
 - [Log emoji conventions](emoji-guide.md)

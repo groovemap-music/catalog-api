@@ -307,7 +307,7 @@ class TestExploreQueries:
         record = {"id": "100", "name": "Warp Records", "release_count": 500, "artist_count": 120, "genre_count": 8}
         driver = _make_driver_with_side_effects([_MockResult(records=[{"id": "100", "name": "Warp Records"}]), _MockResult(single=record)])
         result = await explore_label(driver, "Warp Records")
-        assert result == record
+        assert result == {**record, "removed_from_discogs": False, "removed_in_dump": None}
 
     @pytest.mark.asyncio
     async def test_explore_label_not_found(self) -> None:
@@ -1415,7 +1415,9 @@ class TestGraphStatsQuery:
         await get_graph_stats(driver)
 
         mock_session = driver.session.return_value
-        cypher = cypher_text(mock_session.run.call_args[0][0])
+        # The removed-count read (an index check) runs beside it; pick the count-store statement out.
+        statements = [cypher_text(call[0][0]) for call in mock_session.run.call_args_list]
+        cypher = next(text for text in statements if "UNION ALL" in text)
         for label, var in [("Artist", "a"), ("Label", "l"), ("Release", "r"), ("Master", "m"), ("Genre", "g"), ("Style", "s")]:
             assert f"MATCH ({var}:{label}) WITH count({var}) AS cnt RETURN" in cypher
         assert "RETURN 'artists' AS label, count(a)" not in cypher

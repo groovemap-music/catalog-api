@@ -36,6 +36,8 @@ from common.query_debug import execute_sql
 from psycopg.rows import dict_row
 
 from api.queries.helpers import run_query, run_single
+from api.queries.removed import cypher as with_removed
+from api.queries.removed import mark_fields
 from api.strata import Catalog, Mark, Release, id_key
 
 
@@ -51,28 +53,35 @@ STRATA_READ_TIMEOUT_SECONDS: Final = 10.0
 # ``releases`` is the root's BY degree, which the route checks against MAX_ROOT_RELEASES
 # before it reads the ladder. The pattern names no label or property on the far side, so
 # Neo4j answers it from the node's degree count rather than by walking the relationships.
-_ROOT = """
+# The root is looked up by id, so a root Discogs removed is still drawn, marked (docs/removed-records.md).
+_ROOT = with_removed("""
 MATCH (a:Artist {id: $artist_id})
-RETURN a.id AS id, a.name AS name, COUNT { (a)<-[:BY]-() } AS releases
-"""
+RETURN a.id AS id, a.name AS name, COUNT { (a)<-[:BY]-() } AS releases, MARKS(a)
+""")
 
 # One row per release of the root. Titles are left out: only the few dozen entries a
 # response draws need one, and get_strata_labels fetches those by id.
-_LADDER = """
+#
+# A release Discogs removed is returned, flagged: the catalog is shared by every caller, and
+# api.strata keeps it only for a caller who owns or wants it. Masters and co-credits are live
+# ones; the root stays in its own credit even when it is removed itself.
+_LADDER = with_removed("""
 MATCH (:Artist {id: $artist_id})<-[:BY]-(r:Release)
 WITH DISTINCT r
 CALL (r) {
     OPTIONAL MATCH (r)-[:DERIVED_FROM]->(m:Master)
+    WHERE LIVE(m)
     RETURN m.id AS master_id, CASE WHEN m.year > 0 THEN m.year END AS master_year
     ORDER BY master_id
     LIMIT 1
 }
 CALL (r) {
     MATCH (r)-[:BY]->(credited:Artist)
+    WHERE LIVE(credited) OR credited.id = $artist_id
     RETURN collect(DISTINCT credited.id) AS credit
 }
-RETURN r.id AS id, CASE WHEN r.year > 0 THEN r.year END AS year, master_id, master_year, credit
-"""
+RETURN r.id AS id, CASE WHEN r.year > 0 THEN r.year END AS year, master_id, master_year, credit, MARKS(r)
+""")
 
 _MARKS = """
 MATCH (:User {id: $user_id})-[edge:COLLECTED|WANTS]->(r:Release)-[:BY]->(:Artist {id: $artist_id})
@@ -102,10 +111,10 @@ RETURN releases, masters, artists
 # releases of both. The category is the key, never the raw role string: Discogs roles carry
 # free-text bracket qualifiers, so 2.66 million raw strings collapse to 9,187 bare roles
 # (gm-design-1h2l, finding 1.3), and the category is coarser still.
-_SHARED_PERSONNEL = """
+_SHARED_PERSONNEL = with_removed("""
 UNWIND $master_ids AS master_id
-MATCH (m:Master {id: master_id})<-[:DERIVED_FROM]-(:Release)<-[credit:CREDITED_ON]-(p:Person)
-WHERE credit.category IS NOT NULL
+MATCH (m:Master {id: master_id})<-[:DERIVED_FROM]-(pressing:Release)<-[credit:CREDITED_ON]-(p:Person)
+WHERE credit.category IS NOT NULL AND LIVE(pressing)
 WITH p, credit.category AS category, collect(DISTINCT m.id) AS masters
 WHERE size(masters) > 1
 UNWIND masters AS source
@@ -116,14 +125,16 @@ WITH source, target, collect(DISTINCT category) AS categories, count(DISTINCT p)
 RETURN source, target, categories, people
 ORDER BY people DESC, source, target
 LIMIT $limit
-"""
+""")
 
-_SIBLING_MASTERS = """
+_SIBLING_MASTERS = with_removed("""
 UNWIND $release_ids AS release_id
 MATCH (r:Release {id: release_id})
+WHERE LIVE(r)
 OPTIONAL MATCH (r)-[:DERIVED_FROM]->(m:Master)
+WHERE LIVE(m)
 RETURN r.id AS id, collect(DISTINCT m.id) AS masters
-"""
+""")
 
 # MusicBrainz-only releases (no discogs_release_id) in any release group that either names
 # one of the root's masters or holds a linked sibling of one of the root's releases.
@@ -183,19 +194,26 @@ async def get_strata_ladder(driver: AsyncResilientNeo4jDriver, artist_id: str) -
         if master_id is not None:
             master_years[master_id] = row["master_year"]
         credit = tuple(sorted((str(artist) for artist in row["credit"]), key=id_key))
-        releases.append(Release(str(row["id"]), master_id, row["year"], credit))
+        removed = bool(row.get("removed_from_discogs"))
+        releases.append(
+            Release(str(row["id"]), master_id, row["year"], credit, removed=removed, removed_in_dump=row.get("removed_in_dump") if removed else None)
+        )
     return releases, master_years
 
 
-async def get_strata_catalog(driver: AsyncResilientNeo4jDriver, pg_pool: Any, artist_id: str, artist_name: str | None) -> Catalog:
+async def get_strata_catalog(
+    driver: AsyncResilientNeo4jDriver, pg_pool: Any, artist_id: str, artist_name: str | None, root: dict[str, Any] | None = None
+) -> Catalog:
     """The caller-independent side of a strata read: the Neo4j ladder plus MusicBrainz-only releases.
 
-    ``pg_pool`` may be ``None``, and then the ladder carries Discogs releases only.
+    ``pg_pool`` may be ``None``, and then the ladder carries Discogs releases only. ``root`` is
+    the :func:`get_strata_root` row, whose removal marks the catalog carries.
     """
     releases, master_years = await get_strata_ladder(driver, artist_id)
     if pg_pool is not None and master_years:
         releases = releases + await get_musicbrainz_only_releases(driver, pg_pool, releases, set(master_years))
-    return Catalog(artist_id, artist_name, tuple(releases), master_years)
+    marked = mark_fields(root or {})
+    return Catalog(artist_id, artist_name, tuple(releases), master_years, marked["removed_from_discogs"], marked["removed_in_dump"])
 
 
 async def get_strata_marks(driver: AsyncResilientNeo4jDriver, user_id: str, artist_id: str, pg_pool: Any = None) -> dict[str, Mark]:

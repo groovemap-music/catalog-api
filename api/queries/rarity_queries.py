@@ -32,6 +32,8 @@ import structlog
 from psycopg.rows import dict_row
 
 from api.queries.helpers import run_query
+from api.queries.neo4j_queries import count_removed
+from api.queries.removed import cypher as with_removed
 from api.rarity import (
     CORE_SIGNAL_WEIGHTS,
     FORMAT_RARITY_SCORES,
@@ -122,6 +124,11 @@ __all__ = [
 # degrade as the offset grows.
 #
 # DO NOT reintroduce a bare `MATCH (r:Release)` here.
+#
+# Releases Discogs removed are not scored (docs/removed-records.md): the id pages skip them, so analytics-engine's
+# wholesale replacement of insights.release_rarity drops a removed release on its next run and scores a returned one
+# again. Sibling pressings are live ones. The degree signals stay degree-store counts (an edge to a removed node still
+# counts): recounting live neighbours for every release of a page would expand every hub artist's edges per page.
 
 # Releases per page. Sized so a page's queries stay far inside the 600s
 # server-side transaction timeout while keeping the number of round trips sane.
@@ -139,15 +146,16 @@ RARITY_PAGE_BUDGET_SECONDS = 300
 
 # Keyset pagination over the (uniqueness-constrained, therefore indexed) r.id.
 # Ids are strings, so "" is a valid open-ended start cursor.
-_RELEASE_ID_PAGE_QUERY = """
+_RELEASE_ID_PAGE_QUERY = with_removed("""
 MATCH (r:Release)
-WHERE r.id > $cursor
+WHERE r.id > $cursor AND LIVE(r)
 RETURN r.id AS release_id
 ORDER BY r.id
 LIMIT $limit
-"""
+""")
 
-# Label-count store lookup — O(1) in Neo4j, not a scan.
+# Label-count store lookup — O(1) in Neo4j, not a scan. It counts removed releases too; _warn_on_incomplete_coverage
+# subtracts them when the removed_from_discogs index lets them be counted (neo4j_queries.count_removed).
 _RELEASE_COUNT_QUERY = """
 MATCH (r:Release)
 RETURN count(r) AS total
@@ -158,13 +166,13 @@ RETURN count(r) AS total
 # This is deliberately media-neutral and family-neutral. It used to be folded into the
 # grooved pressing-scarcity query, which made the core's result set depend on a
 # grooved-media concept; ADR 0007 requires the core to enumerate releases on its own.
-_RELEASE_QUERY = """
+_RELEASE_QUERY = with_removed("""
 UNWIND $ids AS rid
 MATCH (r:Release {id: rid})
-OPTIONAL MATCH (r)-[:BY]->(a:Artist)
+OPTIONAL MATCH (r)-[:BY]->(a:Artist) WHERE LIVE(a)
 WITH r, collect(DISTINCT a.name)[0] AS artist_name
 RETURN r.id AS release_id, r.title AS title, artist_name, r.year AS year
-"""
+""")
 
 # 2. Media per release, best evidence first.
 #
@@ -194,17 +202,17 @@ RETURN release_id, label_catalog_size
 
 # 4. Temporal: release year + latest sibling year. Exclude the masterless sentinel
 # before sibling expansion, just as the grooved pressing query does.
-_TEMPORAL_QUERY = """
+_TEMPORAL_QUERY = with_removed("""
 UNWIND $ids AS rid
 MATCH (r:Release {id: rid})
 OPTIONAL MATCH (r)-[:DERIVED_FROM]->(m:Master)
 WHERE NOT m.id IN ['0', 0]
 OPTIONAL MATCH (m)<-[:DERIVED_FROM]-(sibling:Release)
-WHERE sibling.year IS NOT NULL AND sibling <> r
+WHERE sibling.year IS NOT NULL AND sibling <> r AND LIVE(sibling)
 WITH r.id AS release_id, r.year AS year,
      max(sibling.year) AS latest_sibling_year
 RETURN release_id, year, latest_sibling_year
-"""
+""")
 
 # 5. Graph degree per release.
 # Use COUNT {} rather than size([(r)-[]-() | 1]): the list comprehension
@@ -249,13 +257,13 @@ RETURN release_id, genre_max_release_count
 # cost is the release's own few edges. COLLECT, not two OPTIONAL MATCHes, because those would
 # multiply labels by artists on every release. Ids with no value can't be looked up by the routes
 # these columns serve, so they are left out rather than failing the page.
-_RELEASE_IDS_QUERY = """
+_RELEASE_IDS_QUERY = with_removed("""
 UNWIND $ids AS rid
 MATCH (r:Release {id: rid})
 RETURN r.id AS release_id,
-       COLLECT { MATCH (r)-[:ON]->(l:Label) WHERE l.id IS NOT NULL RETURN DISTINCT l.id } AS label_ids,
-       COLLECT { MATCH (r)-[:BY]->(a:Artist) WHERE a.id IS NOT NULL RETURN DISTINCT a.id } AS artist_ids
-"""
+       COLLECT { MATCH (r)-[:ON]->(l:Label) WHERE l.id IS NOT NULL AND LIVE(l) RETURN DISTINCT l.id } AS label_ids,
+       COLLECT { MATCH (r)-[:BY]->(a:Artist) WHERE a.id IS NOT NULL AND LIVE(a) RETURN DISTINCT a.id } AS artist_ids
+""")
 
 # The media-neutral queries, keyed by the fact name their rows are indexed under. Family
 # extension modules contribute further queries through the registry; see
@@ -686,6 +694,13 @@ async def _warn_on_incomplete_coverage(driver: Any, scored: int) -> None:
     if not count_rows:
         return
     total = count_rows[0].get("total")
+    if isinstance(total, int):
+        try:
+            removed = (await count_removed(driver, ("Release",))).get("Release")
+        except Exception:
+            logger.debug("⚠️ Removed release count skipped", exc_info=True)
+            removed = None
+        total -= removed or 0
     if isinstance(total, int) and scored < total:
         logger.warning(
             "⚠️ Rarity pagination covered fewer releases than the graph holds",
@@ -1033,7 +1048,7 @@ async def _rarity_by_graph_members(
     # Fallback: an id the BIGINT column cannot hold, or rows the membership column cannot see.
     release_rows = await run_query(
         driver,
-        f"MATCH (n:{node_label} {{id: $node_id}})<-[:{relation}]-(r:Release) RETURN r.id AS release_id",
+        with_removed(f"MATCH (n:{node_label} {{id: $node_id}})<-[:{relation}]-(r:Release) WHERE LIVE(r) RETURN r.id AS release_id"),
         database="neo4j",
         node_id=node_id,
     )

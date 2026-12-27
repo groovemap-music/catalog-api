@@ -32,6 +32,7 @@ from api.queries.label_dna_queries import (
     get_label_identity,
     get_label_media_profile,
 )
+from api.queries.removed import mark_fields
 from api.telemetry import CACHE_LABEL_DNA, CACHE_LABEL_SIMILAR, cache_get, record_cache_write_failure
 from api.valkey_keys import valkey_key
 
@@ -160,6 +161,7 @@ async def _build_dna(label_id: str) -> tuple[LabelDNA | None, str]:
             for f in _add_media_percentages(media)
         ],
         decades=[DecadeCount(**d) for d in _add_percentages(decades, decade_total)],
+        **mark_fields(profile),
     )
 
     # Cache the result so compare and subsequent /dna calls are instant

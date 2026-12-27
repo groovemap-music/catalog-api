@@ -21,6 +21,13 @@ from api.valkey_keys import valkey_key, valkey_key_prefix
 from api.valkey_routing import AUTH_FAMILIES, CACHE_FAMILIES, RoutedValkey, is_cache_name
 
 
+def _marker(state: str) -> str:
+    """The stored marker for an import state: the state plus the read rules it was served under."""
+    from api.import_cache import READ_RULES_VERSION
+
+    return f"{state}|{READ_RULES_VERSION}"
+
+
 API_ROOT = Path(__file__).resolve().parents[1] / "api"
 
 # The auth keys the review of gm-deployment-t52v named: losing one silently changes who may do what.
@@ -386,7 +393,7 @@ class TestErasureAndInvalidationFailWithTheCacheDown:
 
         auth, cache, routed = _pair()
         await cache.set(valkey_key("explore:a"), "stale")
-        await auth.set(import_cache._MARKER_KEY, "1")
+        await auth.set(import_cache._MARKER_KEY, _marker("1"))
         cache.scan = AsyncMock(side_effect=ValkeyConnectionError("down"))  # type: ignore[method-assign]
         with (
             patch.object(import_cache, "latest_discogs_version", AsyncMock(return_value="2")),
@@ -396,7 +403,7 @@ class TestErasureAndInvalidationFailWithTheCacheDown:
         ):
             await import_cache.check_import_cache(AsyncMock(), routed, None)
 
-        assert await auth.get(import_cache._MARKER_KEY) == "1", "the import was recorded as handled while stale entries remain"
+        assert await auth.get(import_cache._MARKER_KEY) == _marker("1"), "the import was recorded as handled while stale entries remain"
 
     @pytest.mark.asyncio
     async def test_the_next_poll_invalidates_once_the_cache_is_back(self) -> None:
@@ -404,7 +411,7 @@ class TestErasureAndInvalidationFailWithTheCacheDown:
 
         auth, cache, routed = _pair()
         await cache.set(valkey_key("explore:a"), "stale")
-        await auth.set(import_cache._MARKER_KEY, "1")
+        await auth.set(import_cache._MARKER_KEY, _marker("1"))
         patches = (
             patch.object(import_cache, "latest_discogs_version", AsyncMock(return_value="2")),
             patch.object(import_cache, "graph_extraction_complete", AsyncMock(return_value=True)),
@@ -419,7 +426,7 @@ class TestErasureAndInvalidationFailWithTheCacheDown:
             assert await import_cache.check_import_cache(AsyncMock(), routed, None) is True
 
         assert await cache.keys("*") == []
-        assert await auth.get(import_cache._MARKER_KEY) == "2"
+        assert await auth.get(import_cache._MARKER_KEY) == _marker("2")
 
 
 def _with_info(client: Any, *, policy: str, keys: int, evicted: int = 0) -> None:

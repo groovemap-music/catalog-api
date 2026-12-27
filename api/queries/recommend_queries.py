@@ -3,6 +3,10 @@
 Artist similarity: multi-dimensional cosine scoring (genre, style, label, collaborator).
 Enhanced recommendations: multi-signal merging with weighted scoring.
 Explore From Here: personalized traversal with taste-based ranking.
+
+Nothing Discogs removed is recommended or counted toward a similarity (docs/removed-records.md): candidate artists,
+recommended releases and every profile dimension are live. The caller's own collection still feeds taste signals with
+every release it holds, removed or not, since that is what they own.
 """
 
 import asyncio
@@ -11,6 +15,7 @@ from typing import Any
 from common import AsyncResilientNeo4jDriver
 
 from api.queries.helpers import run_query, run_single
+from api.queries.removed import cypher as with_removed
 from api.queries.similarity import cosine_similarity, to_genre_vector
 
 
@@ -36,38 +41,41 @@ _SIGNAL_WEIGHTS = {
 
 async def get_artist_identity(driver: AsyncResilientNeo4jDriver, artist_id: str) -> dict[str, Any] | None:
     """Get basic artist info and release count."""
-    cypher = """
+    cypher = with_removed("""
     MATCH (a:Artist {id: $artist_id})
-    OPTIONAL MATCH (r:Release)-[:BY]->(a)
+    OPTIONAL MATCH (r:Release)-[:BY]->(a) WHERE LIVE(r)
     RETURN a.id AS artist_id, a.name AS artist_name,
-           count(DISTINCT r) AS release_count
-    """
+           count(DISTINCT r) AS release_count, MARKS(a)
+    """)
     return await run_single(driver, cypher, artist_id=artist_id)
 
 
 async def get_artist_profile(driver: AsyncResilientNeo4jDriver, artist_id: str) -> dict[str, Any]:
     """Get an artist's full profile across all similarity dimensions."""
-    genre_cypher = """
+    genre_cypher = with_removed("""
     MATCH (r:Release)-[:BY]->(a:Artist {id: $artist_id}), (r)-[:IS]->(g:Genre)
+    WHERE LIVE(r)
     RETURN g.name AS name, count(DISTINCT r) AS count
     ORDER BY count DESC
-    """
-    style_cypher = """
+    """)
+    style_cypher = with_removed("""
     MATCH (r:Release)-[:BY]->(a:Artist {id: $artist_id}), (r)-[:IS]->(s:Style)
+    WHERE LIVE(r)
     RETURN s.name AS name, count(DISTINCT r) AS count
     ORDER BY count DESC
-    """
-    label_cypher = """
+    """)
+    label_cypher = with_removed("""
     MATCH (r:Release)-[:BY]->(a:Artist {id: $artist_id}), (r)-[:ON]->(l:Label)
+    WHERE LIVE(r) AND LIVE(l)
     RETURN l.name AS name, count(DISTINCT r) AS count
     ORDER BY count DESC
-    """
-    collab_cypher = """
+    """)
+    collab_cypher = with_removed("""
     MATCH (r:Release)-[:BY]->(a:Artist {id: $artist_id}), (r)-[:BY]->(other:Artist)
-    WHERE other.id <> $artist_id
+    WHERE other.id <> $artist_id AND LIVE(r) AND LIVE(other)
     RETURN other.name AS name, count(DISTINCT r) AS count
     ORDER BY count DESC
-    """
+    """)
     genres, styles, labels, collaborators = await asyncio.gather(
         run_query(driver, genre_cypher, artist_id=artist_id),
         run_query(driver, style_cypher, artist_id=artist_id),
@@ -91,31 +99,34 @@ async def _batch_artist_profiles(
     Returns a dict mapping artist_id to {genres, styles, labels, collaborators}.
     This replaces the N+1 pattern of calling get_artist_profile() per candidate.
     """
-    genre_cypher = """
+    genre_cypher = with_removed("""
     UNWIND $ids AS aid
     MATCH (r:Release)-[:BY]->(a:Artist {id: aid}), (r)-[:IS]->(g:Genre)
+    WHERE LIVE(r)
     WITH a.id AS artist_id, g.name AS name, count(DISTINCT r) AS count
     RETURN artist_id, collect({name: name, count: count}) AS items
-    """
-    style_cypher = """
+    """)
+    style_cypher = with_removed("""
     UNWIND $ids AS aid
     MATCH (r:Release)-[:BY]->(a:Artist {id: aid}), (r)-[:IS]->(s:Style)
+    WHERE LIVE(r)
     WITH a.id AS artist_id, s.name AS name, count(DISTINCT r) AS count
     RETURN artist_id, collect({name: name, count: count}) AS items
-    """
-    label_cypher = """
+    """)
+    label_cypher = with_removed("""
     UNWIND $ids AS aid
     MATCH (r:Release)-[:BY]->(a:Artist {id: aid}), (r)-[:ON]->(l:Label)
+    WHERE LIVE(r) AND LIVE(l)
     WITH a.id AS artist_id, l.name AS name, count(DISTINCT r) AS count
     RETURN artist_id, collect({name: name, count: count}) AS items
-    """
-    collab_cypher = """
+    """)
+    collab_cypher = with_removed("""
     UNWIND $ids AS aid
     MATCH (r:Release)-[:BY]->(a:Artist {id: aid}), (r)-[:BY]->(other:Artist)
-    WHERE other.id <> aid
+    WHERE other.id <> aid AND LIVE(r) AND LIVE(other)
     WITH a.id AS artist_id, other.name AS name, count(DISTINCT r) AS count
     RETURN artist_id, collect({name: name, count: count}) AS items
-    """
+    """)
     genre_rows, style_rows, label_rows, collab_rows = await asyncio.gather(
         run_query(driver, genre_cypher, ids=candidate_ids),
         run_query(driver, style_cypher, ids=candidate_ids),
@@ -152,11 +163,12 @@ async def get_profiled_artists(driver: AsyncResilientNeo4jDriver, artist_ids: li
     """
     if not artist_ids:
         return []
-    summary_cypher = """
-    MATCH (a:Artist) WHERE a.id IN $ids AND a.name IS NOT NULL
-    OPTIONAL MATCH (r:Release)-[:BY]->(a)
+    # A precomputed list can name an artist Discogs has since removed: it is omitted like an unknown one.
+    summary_cypher = with_removed("""
+    MATCH (a:Artist) WHERE a.id IN $ids AND a.name IS NOT NULL AND LIVE(a)
+    OPTIONAL MATCH (r:Release)-[:BY]->(a) WHERE LIVE(r)
     RETURN a.id AS artist_id, a.name AS artist_name, count(DISTINCT r) AS release_count
-    """
+    """)
     summaries = await run_query(driver, summary_cypher, ids=artist_ids)
     if not with_profiles:
         return list(summaries)
@@ -184,8 +196,9 @@ async def get_candidate_artists(driver: AsyncResilientNeo4jDriver, artist_id: st
     - Inner release scan capped at 100K per genre to prevent full traversal
       of mega-genres (Rock: 7M → 100K releases sampled).
     """
-    candidates_cypher = """
+    candidates_cypher = with_removed("""
     MATCH (a:Artist {id: $artist_id})<-[:BY]-(r:Release)-[:IS]->(g:Genre)
+    WHERE LIVE(r)
     WITH a, g, count(DISTINCT r) AS genre_count
     ORDER BY genre_count DESC
     LIMIT 5
@@ -194,10 +207,11 @@ async def get_candidate_artists(driver: AsyncResilientNeo4jDriver, artist_id: st
     CALL {
         WITH g2, a
         MATCH (g2)<-[:IS]-(r2:Release)
+        WHERE LIVE(r2)
         WITH r2, a
         LIMIT 100000
         MATCH (r2)-[:BY]->(a2:Artist)
-        WHERE a2 <> a AND a2.name IS NOT NULL
+        WHERE a2 <> a AND a2.name IS NOT NULL AND LIVE(a2)
         WITH a2, count(DISTINCT r2) AS shared_in_genre
         ORDER BY shared_in_genre DESC
         LIMIT 500
@@ -209,7 +223,7 @@ async def get_candidate_artists(driver: AsyncResilientNeo4jDriver, artist_id: st
            shared_count AS release_count
     ORDER BY shared_count DESC
     LIMIT 200
-    """
+    """)
     candidates = await run_query(
         driver,
         candidates_cypher,
@@ -367,7 +381,7 @@ async def get_collector_counts(driver: AsyncResilientNeo4jDriver, release_ids: l
 
 async def get_label_affinity_candidates(driver: AsyncResilientNeo4jDriver, user_id: str, limit: int = 50) -> list[dict[str, Any]]:
     """Get releases from the user's top labels that they don't own."""
-    cypher = """
+    cypher = with_removed("""
     MATCH (u:User {id: $user_id})-[:COLLECTED]->(r:Release)-[:ON]->(l:Label)
     WITH u, l, count(r) AS label_count
     ORDER BY label_count DESC
@@ -375,8 +389,9 @@ async def get_label_affinity_candidates(driver: AsyncResilientNeo4jDriver, user_
     MATCH (rec:Release)-[:ON]->(l)
     WHERE NOT (u)-[:COLLECTED]->(rec)
       AND NOT (u)-[:WANTS]->(rec)
+      AND LIVE(rec) AND LIVE(l)
     WITH rec, l, label_count
-    OPTIONAL MATCH (rec)-[:BY]->(a:Artist)
+    OPTIONAL MATCH (rec)-[:BY]->(a:Artist) WHERE LIVE(a)
     OPTIONAL MATCH (rec)-[:IS]->(g:Genre)
     RETURN rec.id AS id, rec.title AS title,
            collect(DISTINCT a.name)[0] AS artist,
@@ -385,28 +400,28 @@ async def get_label_affinity_candidates(driver: AsyncResilientNeo4jDriver, user_
            label_count AS score
     ORDER BY score DESC
     LIMIT $limit
-    """
+    """)
     rows = await run_query(driver, cypher, user_id=user_id, limit=limit)
     return [{**row, "source": f"label: {row['label']} (top label)", "score": row["score"]} for row in rows]
 
 
 async def get_blindspot_candidates(driver: AsyncResilientNeo4jDriver, user_id: str, limit: int = 50) -> list[dict[str, Any]]:
     """Get releases in the user's blind-spot genres."""
-    cypher = """
+    cypher = with_removed("""
     MATCH (u:User {id: $user_id})-[:COLLECTED]->(r:Release)-[:BY]->(a:Artist)
     WITH u, a, count(r) AS artist_releases
     ORDER BY artist_releases DESC
     LIMIT 20
     MATCH (a)<-[:BY]-(other:Release)-[:IS]->(g:Genre)
-    WHERE NOT (u)-[:COLLECTED]->(other)
+    WHERE NOT (u)-[:COLLECTED]->(other) AND LIVE(other) AND LIVE(a)
     WITH u, g.name AS genre, count(DISTINCT a) AS artist_overlap, collect(DISTINCT other)[0..5] AS sample
     OPTIONAL MATCH (u)-[:COLLECTED]->(cr:Release)-[:IS]->(cg:Genre)
     WHERE cg.name = genre
     WITH genre, artist_overlap, sample, count(cr) AS already_have
     WHERE already_have = 0
     UNWIND sample AS rec
-    OPTIONAL MATCH (rec)-[:BY]->(ra:Artist)
-    OPTIONAL MATCH (rec)-[:ON]->(rl:Label)
+    OPTIONAL MATCH (rec)-[:BY]->(ra:Artist) WHERE LIVE(ra)
+    OPTIONAL MATCH (rec)-[:ON]->(rl:Label) WHERE LIVE(rl)
     RETURN rec.id AS id, rec.title AS title,
            collect(DISTINCT ra.name)[0] AS artist,
            collect(DISTINCT rl.name)[0] AS label,
@@ -415,7 +430,7 @@ async def get_blindspot_candidates(driver: AsyncResilientNeo4jDriver, user_id: s
            artist_overlap AS score
     ORDER BY score DESC
     LIMIT $limit
-    """
+    """)
     rows = await run_query(driver, cypher, user_id=user_id, limit=limit)
     return [{**row, "source": f"blind_spot: {row['genres'][0] if row.get('genres') else 'unknown'}"} for row in rows]
 

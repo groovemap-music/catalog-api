@@ -54,7 +54,8 @@
       "response_fields": [
         "id", "name", "release_count", "is_placeholder",
         "first_year", "last_year", "years_active", "total_releases", "peak_decade",
-        "longevity_rank", "longevity_rank_of"
+        "longevity_rank", "longevity_rank_of",
+        "removed_from_discogs", "removed_in_dump"
       ]
     },
     "oauth_authorize": {"method": "GET", "path": "/api/oauth/authorize/discogs"},

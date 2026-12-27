@@ -14,6 +14,7 @@ from neo4j.exceptions import ClientError as Neo4jClientError
 
 from api.limiter import limiter
 from api.queries import network_queries
+from api.queries.removed import mark_fields
 from api.telemetry import CACHE_NETWORK_CENTRALITY, CACHE_NETWORK_CLUSTER, cache_get, record_cache_write_failure
 from api.valkey_keys import valkey_key
 
@@ -87,6 +88,7 @@ async def artist_collaborators(
             "collaborators": collaborators,
             "total": total,
             "truncated": truncated,
+            **mark_fields(identity),
         }
     )
 
@@ -135,6 +137,7 @@ async def artist_centrality(
             "group_count": result["group_count"],
             "alias_count": result["alias_count"],
         },
+        **mark_fields(result),
     }
 
     if _valkey:

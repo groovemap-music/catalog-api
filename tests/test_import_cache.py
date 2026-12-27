@@ -16,6 +16,11 @@ from api.cache_budget import index_key, store_within_budget
 from api.telemetry import CACHE_EXPLORE, CACHE_STRATA, CACHE_TRENDS
 
 
+def _marker(state: str) -> str:
+    """The stored marker for an import state: the state plus the read rules it was served under."""
+    return f"{state}|{import_cache.READ_RULES_VERSION}"
+
+
 _REAL_GRAPH_MAINTENANCE = import_cache.graph_maintenance
 _REAL_GRAPH_COMPLETE = import_cache.graph_extraction_complete
 
@@ -49,14 +54,18 @@ async def test_a_new_import_drops_every_explore_and_trends_key_and_keeps_the_res
     await valkey.set(valkey_key("explore:strata:10263"), "{}")
     await valkey.set(valkey_key("explore:strata:personnel:abc"), "[]")
     await valkey.set(valkey_key("trends:artist:Rock"), "{}")
+    # Personal recommendation and fit pages, and NLQ answers, quote graph reads too, so they go with the import.
     await valkey.set(valkey_key("recommend:explore:u1:x"), "{}")
-    await valkey.set(import_cache._MARKER_KEY, "1")
+    await valkey.set(valkey_key("nlq:abc"), "{}")
+    await valkey.set(valkey_key("nlq-budget:2026-12-26"), "3")
+    await valkey.set(valkey_key("sync:cooldown:u1"), "1")
+    await valkey.set(import_cache._MARKER_KEY, _marker("1"))
 
     with patch.object(import_cache, "latest_discogs_version", AsyncMock(return_value="2")):
         assert await import_cache.check_import_cache(AsyncMock(), valkey, None) is True
 
-    assert await _keys(valkey) == sorted([import_cache._MARKER_KEY, valkey_key("recommend:explore:u1:x")])
-    assert await _get(valkey, import_cache._MARKER_KEY) == "2"
+    assert await _keys(valkey) == sorted([import_cache._MARKER_KEY, valkey_key("nlq-budget:2026-12-26"), valkey_key("sync:cooldown:u1")])
+    assert await _get(valkey, import_cache._MARKER_KEY) == _marker("2")
 
 
 @pytest.mark.asyncio
@@ -67,7 +76,7 @@ async def test_expand_pages_and_their_budget_index_are_dropped_with_the_explore_
     await valkey.zadd(valkey_key("expand:index"), {valkey_key("expand:3f2a9c"): 9_999_999_999})
     await valkey.set(valkey_key("expand:unrelated-but-same-family"), "{}")
     await valkey.set(valkey_key("explore:artist:David Bowie"), "{}")
-    await valkey.set(import_cache._MARKER_KEY, "1")
+    await valkey.set(import_cache._MARKER_KEY, _marker("1"))
 
     with patch.object(import_cache, "latest_discogs_version", AsyncMock(return_value="2")):
         assert await import_cache.check_import_cache(AsyncMock(), valkey, None) is True
@@ -81,7 +90,7 @@ async def test_the_cached_enrichment_status_is_dropped_by_an_import_and_other_en
     valkey = _store()
     await valkey.set(valkey_key("enrichment:status"), '{"coverage": 1}')
     await valkey.set(valkey_key("enrichment:other"), "keep")
-    await valkey.set(import_cache._MARKER_KEY, "1")
+    await valkey.set(import_cache._MARKER_KEY, _marker("1"))
 
     with patch.object(import_cache, "latest_discogs_version", AsyncMock(return_value="2")):
         assert await import_cache.check_import_cache(AsyncMock(), valkey, None) is True
@@ -101,7 +110,7 @@ async def test_auth_keys_survive_an_import_invalidation() -> None:
     for key in survivors:
         await valkey.set(key, "1")
     await valkey.set(valkey_key("explore:artist:David Bowie"), "{}")
-    await valkey.set(import_cache._MARKER_KEY, "1")
+    await valkey.set(import_cache._MARKER_KEY, _marker("1"))
 
     with patch.object(import_cache, "latest_discogs_version", AsyncMock(return_value="2")):
         assert await import_cache.check_import_cache(AsyncMock(), valkey, None) is True
@@ -119,13 +128,13 @@ async def test_the_first_run_records_the_version_and_deletes_nothing() -> None:
         assert await import_cache.check_import_cache(AsyncMock(), valkey, None) is False
 
     assert await _get(valkey, valkey_key("explore:artist:David Bowie")) == "{}"
-    assert await _get(valkey, import_cache._MARKER_KEY) == "1"
+    assert await _get(valkey, import_cache._MARKER_KEY) == _marker("1")
 
 
 @pytest.mark.asyncio
 async def test_the_same_version_on_a_later_poll_changes_nothing() -> None:
     valkey = _store()
-    await valkey.set(import_cache._MARKER_KEY, "1")
+    await valkey.set(import_cache._MARKER_KEY, _marker("1"))
     await valkey.set(valkey_key("explore:artist:David Bowie"), "{}")
 
     with patch.object(import_cache, "latest_discogs_version", AsyncMock(return_value="1")):
@@ -150,7 +159,7 @@ async def test_no_complete_import_yet_does_nothing() -> None:
 async def test_a_finished_sql_load_waits_for_the_graph_then_invalidates_once() -> None:
     """The SQL latch can complete before the Neo4j counts do. Nothing is dropped until the graph is done too."""
     valkey = _store()
-    await valkey.set(import_cache._MARKER_KEY, "1")
+    await valkey.set(import_cache._MARKER_KEY, _marker("1"))
     await valkey.set(valkey_key("explore:artist:David Bowie"), '{"release_count": 8850}')
 
     with (
@@ -159,7 +168,7 @@ async def test_a_finished_sql_load_waits_for_the_graph_then_invalidates_once() -
     ):
         assert await import_cache.check_import_cache(AsyncMock(), valkey, None) is False
         assert await _get(valkey, valkey_key("explore:artist:David Bowie")) == '{"release_count": 8850}'
-        assert await _get(valkey, import_cache._MARKER_KEY) == "1"
+        assert await _get(valkey, import_cache._MARKER_KEY) == _marker("1")
 
     with (
         patch.object(import_cache, "latest_discogs_version", AsyncMock(return_value="2")),
@@ -180,7 +189,7 @@ async def test_a_full_budget_accepts_new_writes_after_invalidation(cache: str) -
         assert await store_within_budget(valkey, cache=cache, key=valkey_key(f"{cache}:k{n}"), value="{}", ttl=86400, max_keys=3)
     assert not await store_within_budget(valkey, cache=cache, key=valkey_key(f"{cache}:new"), value="{}", ttl=86400, max_keys=3)  # full
     assert await valkey.zcard(index_key(cache)) == 3
-    await valkey.set(import_cache._MARKER_KEY, "1")
+    await valkey.set(import_cache._MARKER_KEY, _marker("1"))
 
     with patch.object(import_cache, "latest_discogs_version", AsyncMock(return_value="2")):
         assert await import_cache.check_import_cache(AsyncMock(), valkey, None) is True
@@ -193,7 +202,7 @@ async def test_a_full_budget_accepts_new_writes_after_invalidation(cache: str) -
 async def test_the_watcher_waits_for_the_enricher_maintenance_before_invalidating() -> None:
     """A cache refilled before maintained_at holds pre-maintenance counts for its whole TTL."""
     valkey = _store()
-    await valkey.set(import_cache._MARKER_KEY, "1")
+    await valkey.set(import_cache._MARKER_KEY, _marker("1"))
     await valkey.set(valkey_key("explore:artist:David Bowie"), '{"release_count": 8850}')
 
     with (
@@ -201,7 +210,7 @@ async def test_the_watcher_waits_for_the_enricher_maintenance_before_invalidatin
         patch.object(import_cache, "graph_maintenance", AsyncMock(return_value=(False, None))),
     ):
         assert await import_cache.check_import_cache(AsyncMock(), valkey, None) is False
-        assert await _get(valkey, import_cache._MARKER_KEY) == "1"  # untouched: the next poll tries again
+        assert await _get(valkey, import_cache._MARKER_KEY) == _marker("1")  # untouched: the next poll tries again
     assert await _get(valkey, valkey_key("explore:artist:David Bowie")) == '{"release_count": 8850}'
 
     with patch.object(import_cache, "latest_discogs_version", AsyncMock(return_value="2")):
@@ -213,15 +222,15 @@ async def test_the_watcher_waits_for_the_enricher_maintenance_before_invalidatin
 async def test_the_arrival_of_stats_version_invalidates_once_more() -> None:
     """The artist and label sweeps (primary_genre, HAS_STYLE) finish after maintained_at; caches filled in between are stale."""
     valkey = _store()
-    await valkey.set(import_cache._MARKER_KEY, "1")
+    await valkey.set(import_cache._MARKER_KEY, _marker("1"))
     with patch.object(import_cache, "latest_discogs_version", AsyncMock(return_value="2")):
         assert await import_cache.check_import_cache(AsyncMock(), valkey, None) is True  # maintained, no stats_version yet
-        assert await _get(valkey, import_cache._MARKER_KEY) == "2"
+        assert await _get(valkey, import_cache._MARKER_KEY) == _marker("2")
         await valkey.set(valkey_key("explore:artist:Filled in between"), "{}")
         assert await import_cache.check_import_cache(AsyncMock(), valkey, None) is False  # nothing new
         with patch.object(import_cache, "graph_maintenance", AsyncMock(return_value=(True, 1))):
             assert await import_cache.check_import_cache(AsyncMock(), valkey, None) is True
-            assert await _get(valkey, import_cache._MARKER_KEY) == "2:1"
+            assert await _get(valkey, import_cache._MARKER_KEY) == _marker("2:1")
             assert await import_cache.check_import_cache(AsyncMock(), valkey, None) is False  # same state again
         assert await _get(valkey, valkey_key("explore:artist:Filled in between")) is None
 
@@ -254,7 +263,7 @@ def test_a_watcher_that_cannot_start_is_reported_as_an_error_with_an_alert(valke
 @pytest.mark.asyncio
 async def test_a_version_waiting_hours_on_maintenance_raises_an_alert_and_a_short_wait_does_not() -> None:
     valkey = _store()
-    await valkey.set(import_cache._MARKER_KEY, "1")
+    await valkey.set(import_cache._MARKER_KEY, _marker("1"))
     with (
         patch.object(import_cache, "latest_discogs_version", AsyncMock(return_value="2")),
         patch.object(import_cache, "graph_maintenance", AsyncMock(return_value=(False, None))),
@@ -275,7 +284,7 @@ async def test_a_version_waiting_hours_on_maintenance_raises_an_alert_and_a_shor
 @pytest.mark.asyncio
 async def test_the_wait_clock_is_cleared_once_the_version_is_maintained_and_restarts_for_a_new_version() -> None:
     valkey = _store()
-    await valkey.set(import_cache._MARKER_KEY, "1")
+    await valkey.set(import_cache._MARKER_KEY, _marker("1"))
     with patch.object(import_cache, "latest_discogs_version", AsyncMock(return_value="2")):
         with patch.object(import_cache, "graph_maintenance", AsyncMock(return_value=(False, None))):
             await import_cache.check_import_cache(AsyncMock(), valkey, None)
@@ -364,3 +373,34 @@ async def test_the_watch_loop_survives_a_failed_poll_and_stops_on_cancellation()
         await import_cache.run_import_cache_watch(object(), object(), object(), 1)
     assert polls.await_count == 2
     assert [entry["log_level"] for entry in logs] == ["error"]
+
+
+@pytest.mark.asyncio
+async def test_a_marker_from_before_the_read_rules_drops_the_caches_once() -> None:
+    """A deploy that changes the read rules (leaving removed records out) flushes caches filled under the old rules.
+
+    The import is the same, so nothing else would: the marker a previous build stored has no rules suffix.
+    """
+    valkey = _store()
+    await valkey.set(import_cache._MARKER_KEY, "1")  # stored by a build before the rules version existed
+    await valkey.set(valkey_key("explore:artist:David Bowie"), '{"release_count": 8850}')
+
+    with patch.object(import_cache, "latest_discogs_version", AsyncMock(return_value="1")):
+        assert await import_cache.check_import_cache(AsyncMock(), valkey, None) is True
+        assert await _get(valkey, valkey_key("explore:artist:David Bowie")) is None
+        assert await _get(valkey, import_cache._MARKER_KEY) == _marker("1")
+        assert await import_cache.check_import_cache(AsyncMock(), valkey, None) is False  # once only
+
+
+@pytest.mark.asyncio
+async def test_the_observed_state_follows_the_marker_on_every_poll(monkeypatch: pytest.MonkeyPatch) -> None:
+    """In-process results (autocomplete, hubs, the genre tree) key on observed_state, so it must move with each import."""
+    monkeypatch.setattr(import_cache, "_observed_state", None)
+    valkey = _store()
+    await valkey.set(import_cache._MARKER_KEY, _marker("1"))
+    with patch.object(import_cache, "latest_discogs_version", AsyncMock(return_value="1")):
+        await import_cache.check_import_cache(AsyncMock(), valkey, None)
+    assert import_cache.observed_state() == _marker("1")  # a replica that did not flush still learns the state
+    with patch.object(import_cache, "latest_discogs_version", AsyncMock(return_value="2")):
+        await import_cache.check_import_cache(AsyncMock(), valkey, None)
+    assert import_cache.observed_state() == _marker("2")

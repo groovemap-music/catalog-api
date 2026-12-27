@@ -790,6 +790,8 @@ class NLQToolRunner:
             return {"error": f"Label name '{exc.name}' is ambiguous: {len(exc.candidates)} labels share it", "candidates": exc.candidates}
         except neo4j_queries.PathTooBroadError:
             return {"error": "path search too broad: both ends are very widely connected, pick a more specific one"}
+        except neo4j_queries.PathEndpointRemovedError as exc:
+            return {"error": f"'{exc.endpoint_id}' was removed from Discogs, so no path is searched to it", "removed_from_discogs": True}
 
     async def _handle_get_collaborators(self, params: dict[str, Any], _user_id: str | None) -> dict[str, Any]:
         import common.agent_tools as agent_tools  # noqa: PLC0415

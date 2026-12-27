@@ -40,7 +40,12 @@ class TestQueryText:
 
     async def test_the_ladder_reads_masters_only_through_derived_from(self) -> None:
         assert "OPTIONAL MATCH (r)-[:DERIVED_FROM]->(m:Master)" in strata_queries._LADDER
-        assert "WHERE" not in strata_queries._LADDER
+        # The only conditions are the removed-record ones (docs/removed-records.md); nothing filters by id or year.
+        conditions = re.findall(r"WHERE (.*)", strata_queries._LADDER)
+        assert conditions == [
+            "coalesce(m.removed_from_discogs, false) = false",
+            "coalesce(credited.removed_from_discogs, false) = false OR credited.id = $artist_id",
+        ]
 
     async def test_personnel_edges_key_on_category_never_on_the_raw_role(self) -> None:
         assert "credit.category" in strata_queries._SHARED_PERSONNEL

@@ -15,6 +15,7 @@ from typing import Any
 from common import AsyncResilientNeo4jDriver
 
 from api.queries.helpers import run_query, run_single
+from api.queries.removed import cypher as with_removed
 
 
 # Budget for one genre's co-occurrence scan. Rock, the largest genre, took 16 s on lux. This is a
@@ -35,17 +36,21 @@ RETURN g.name AS name, g.release_count AS release_count
 ORDER BY coalesce(g.release_count, 0) DESC, g.name
 """
 
-_GENRE_COUNT_CYPHER = """
+# Both count live releases only (docs/removed-records.md). The stored Genre.release_count is the enricher's and may still
+# count removed ones until it leaves them out.
+_GENRE_COUNT_CYPHER = with_removed("""
 MATCH (g:Genre {name: $genre})<-[:IS]-(r:Release)
+WHERE LIVE(r)
 RETURN count(DISTINCT r) AS release_count
-"""
+""")
 
-_GENRE_STYLES_CYPHER = """
+_GENRE_STYLES_CYPHER = with_removed("""
 MATCH (g:Genre {name: $genre})<-[:IS]-(r:Release)-[:IS]->(s:Style)
+WHERE LIVE(r)
 WITH s.name AS name, count(DISTINCT r) AS release_count
 RETURN name, release_count
 ORDER BY release_count DESC, name
-"""
+""")
 
 
 async def get_genre_signature(driver: AsyncResilientNeo4jDriver) -> str:

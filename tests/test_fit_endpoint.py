@@ -130,6 +130,8 @@ def test_full_profile(test_client: TestClient, auth_headers: dict[str, str]) -> 
         "year": 1957,
         "media_families": ["grooved"],
         "rarity": {"score": 72.5, "tier": "scarce"},
+        "removed_from_discogs": False,
+        "removed_in_dump": None,
     }
     assert set(body["components"]) == {"affinity", "novelty", "bridge", "depth", "redundancy"}
     for component in body["components"].values():

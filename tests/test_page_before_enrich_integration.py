@@ -162,6 +162,8 @@ async def test_collection_and_wantlist_pages_are_unchanged(neo4j_driver: AsyncRe
         collection, collected_total = await user_queries.get_user_collection(neo4j_driver, "u1", limit=limit, offset=offset)
         wantlist, wanted_total = await user_queries.get_user_wantlist(neo4j_driver, "u1", limit=limit, offset=offset)
 
+    # The rows are the old rows plus the two additive removed-record fields (docs/removed-records.md); nothing here is removed.
+    assert all((row.pop("removed_from_discogs"), row.pop("removed_in_dump")) == (False, None) for row in (*collection, *wantlist))
     assert collection == await run_query(neo4j_driver, _OLD_COLLECTION, database="neo4j", **params)
     assert wantlist == await run_query(neo4j_driver, _OLD_WANTLIST, database="neo4j", **params)
     assert collected_total == 30

@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from api import explore_discovery as ed
+from api import import_cache
 
 
 # (id, label, name, key id) per node; undirected edges (a, b, relationship type).
@@ -460,3 +461,33 @@ async def test_an_overrunning_builder_cannot_delete_another_replicas_lock() -> N
     await ed._release_lock("genre", "Rock")
     assert ed._lock_key("genre", "Rock") not in valkey.data
     ed.configure(None)
+
+
+@pytest.mark.asyncio
+async def test_a_new_import_state_rebuilds_the_hub_and_no_stage_is_reused(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A record Discogs removed (or one that returned) changes no release count, so the import state must retire the hub.
+
+    The watcher in api/import_cache.py moves observed_state on every replica's poll; the next refresh then rebuilds
+    without a restart, and every stage is scanned again rather than reused from before the import.
+    """
+    _reset()
+    ed._hubs.clear()
+    monkeypatch.setattr(import_cache, "_observed_state", "1|removed-1")
+    scans = {"n": 0}
+    healthy = _hub_queries()
+
+    async def counting(driver: Any, cypher: str, **params: Any) -> list[dict[str, Any]]:
+        if "o:Genre OR o:Style" in cypher:
+            scans["n"] += 1
+        return await healthy(driver, cypher, **params)
+
+    with patch.object(ed, "run_query", counting):
+        assert (await ed.refresh_hubs(object()))[0] == 1
+        assert (await ed.refresh_hubs(object()))[0] == 0  # same state: current
+        assert ed._hubs[("genre", "Rock")].state == "1|removed-1"
+        monkeypatch.setattr(import_cache, "_observed_state", "2|removed-1")
+        assert (await ed.refresh_hubs(object()))[0] == 1  # rebuilt under the new state
+    assert scans["n"] == 2
+    assert ed._hubs[("genre", "Rock")].state == "2|removed-1"
+    assert ed._decode(ed._encode(ed._hubs[("genre", "Rock")])) == ed._hubs[("genre", "Rock")]
+    _reset()

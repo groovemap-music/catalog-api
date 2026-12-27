@@ -8,6 +8,10 @@ Graph model additions (curator):
   (User)-[:WANTS    {rating, date_added, synced_at}]->(Release)
   (User)-[:COLLECTED]->(Release)-[:BY]->(Artist)
   (User)-[:COLLECTED]->(Release)-[:IS]->(Genre)
+
+A user's collection and wantlist never lose an item silently: a release Discogs removed stays in
+every list, count and statistic, and each row says so with ``removed_from_discogs`` and
+``removed_in_dump`` (docs/removed-records.md). Recommendations are live releases only.
 """
 
 import asyncio
@@ -18,6 +22,7 @@ from common import AsyncResilientNeo4jDriver
 
 from api.identity import lookup_owned_copy_ids, native_ids_for
 from api.queries.helpers import run_count, run_query
+from api.queries.removed import cypher as with_removed
 
 
 async def attach_release_identity(
@@ -66,7 +71,7 @@ async def get_user_collection(
 
     Returns (results, total_count).
     """
-    cypher = """
+    cypher = with_removed("""
     MATCH (u:User {id: $user_id})-[c:COLLECTED]->(r:Release)
     WITH r, c
     ORDER BY c.date_added DESC, r.id
@@ -85,9 +90,9 @@ async def get_user_collection(
            artist_name AS artist, label_name AS label,
            genres, styles,
            c.rating AS rating, c.date_added AS date_added,
-           c.folder_id AS folder_id
+           c.folder_id AS folder_id, MARKS(r)
     ORDER BY c.date_added DESC, r.id
-    """
+    """)
     count_cypher = """
     MATCH (u:User {id: $user_id})-[:COLLECTED]->(r:Release)
     RETURN count(r) AS total
@@ -109,7 +114,7 @@ async def get_user_wantlist(
 
     Returns (results, total_count).
     """
-    cypher = """
+    cypher = with_removed("""
     MATCH (u:User {id: $user_id})-[w:WANTS]->(r:Release)
     WITH r, w
     ORDER BY w.date_added DESC, r.id
@@ -127,9 +132,9 @@ async def get_user_wantlist(
            r.catalog_number AS catalog_number,
            artist_name AS artist, label_name AS label,
            genres, styles,
-           w.rating AS rating, w.date_added AS date_added
+           w.rating AS rating, w.date_added AS date_added, MARKS(r)
     ORDER BY w.date_added DESC, r.id
-    """
+    """)
     count_cypher = """
     MATCH (u:User {id: $user_id})-[:WANTS]->(r:Release)
     RETURN count(r) AS total
@@ -151,17 +156,19 @@ async def get_user_recommendations(
     Finds artists with the most collected releases, then surfaces other
     releases by those artists that the user hasn't collected or wanted yet.
     """
-    cypher = """
+    cypher = with_removed("""
     MATCH (u:User {id: $user_id})-[:COLLECTED]->(r:Release)-[:BY]->(a:Artist)
+    WHERE LIVE(a)
     WITH u, a, count(r) AS collected_count
     ORDER BY collected_count DESC
     LIMIT 10
     MATCH (a)<-[:BY]-(rec:Release)
     WHERE NOT (u)-[:COLLECTED]->(rec)
       AND NOT (u)-[:WANTS]->(rec)
+      AND LIVE(rec)
     WITH rec, sum(collected_count) AS score
-    OPTIONAL MATCH (rec)-[:BY]->(artist:Artist)
-    OPTIONAL MATCH (rec)-[:ON]->(lbl:Label)
+    OPTIONAL MATCH (rec)-[:BY]->(artist:Artist) WHERE LIVE(artist)
+    OPTIONAL MATCH (rec)-[:ON]->(lbl:Label) WHERE LIVE(lbl)
     OPTIONAL MATCH (rec)-[:IS]->(g:Genre)
     WITH rec, score,
          collect(DISTINCT artist.name)[0] AS artist_name,
@@ -172,7 +179,7 @@ async def get_user_recommendations(
            genres, score
     ORDER BY score DESC
     LIMIT $limit
-    """
+    """)
     return await run_query(driver, cypher, user_id=user_id, limit=limit)
 
 

@@ -165,10 +165,21 @@ class TestPathBounds:
     @pytest.mark.asyncio
     async def test_hub_guard_can_be_disabled(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("PATH_HUB_DEGREE_THRESHOLD", "0")
-        run_single = AsyncMock(return_value=None)
+        # The endpoint read still runs, to refuse an endpoint Discogs removed, but no degree refuses the path.
+        run_single = AsyncMock(side_effect=[{"from_degree": 900_000, "to_degree": 800_000, "from_removed": False, "to_removed": False}, None])
         with patch.object(neo4j_queries, "run_single", run_single):
+            assert await neo4j_queries.find_shortest_path(MagicMock(), "1", "2") is None
+        assert run_single.await_count == 2
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("side", ["from", "to"])
+    async def test_a_removed_endpoint_is_refused_before_the_search(self, side: str) -> None:
+        guard = {"from_degree": 3, "to_degree": 4, "from_removed": side == "from", "to_removed": side == "to"}
+        run_single = AsyncMock(side_effect=[guard, None])
+        with patch.object(neo4j_queries, "run_single", run_single), pytest.raises(neo4j_queries.PathEndpointRemovedError) as raised:
             await neo4j_queries.find_shortest_path(MagicMock(), "1", "2")
-        assert run_single.await_count == 1
+        assert raised.value.endpoint_id == ("1" if side == "from" else "2")
+        assert run_single.await_count == 1  # the shortestPath never ran
 
 
 class TestTrendsLiveFallback:

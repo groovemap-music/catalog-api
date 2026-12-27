@@ -25,6 +25,7 @@ from api.queries.gap_queries import (
     get_master_metadata,
 )
 from api.queries.media_filters import UnknownMediaIdsError, resolve_media_filter
+from api.queries.removed import mark_fields
 
 
 logger = structlog.get_logger(__name__)
@@ -181,7 +182,7 @@ async def label_gaps(
 
     return JSONResponse(
         content={
-            "entity": {"id": metadata["id"], "name": metadata["name"], "type": "label"},
+            "entity": {"id": metadata["id"], "name": metadata["name"], "type": "label", **mark_fields(metadata)},
             "summary": summary,
             "filters": {"formats": formats or [], "media": media or []},
             "results": results,
@@ -248,7 +249,7 @@ async def artist_gaps(
 
     return JSONResponse(
         content={
-            "entity": {"id": metadata["id"], "name": metadata["name"], "type": "artist"},
+            "entity": {"id": metadata["id"], "name": metadata["name"], "type": "artist", **mark_fields(metadata)},
             "summary": summary,
             "filters": {"formats": formats or [], "media": media or []},
             "results": results,
@@ -315,7 +316,7 @@ async def master_gaps(
 
     return JSONResponse(
         content={
-            "entity": {"id": metadata["id"], "name": metadata["name"], "type": "master"},
+            "entity": {"id": metadata["id"], "name": metadata["name"], "type": "master", **mark_fields(metadata)},
             "summary": summary,
             "filters": {"formats": formats or [], "media": media or []},
             "results": results,

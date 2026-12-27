@@ -10,17 +10,18 @@ import structlog
 from common import AsyncResilientNeo4jDriver
 
 from api.queries.helpers import run_query, run_single
+from api.queries.removed import cypher as with_removed
 
 
 logger = structlog.get_logger(__name__)
 
 
 async def get_artist_identity(driver: AsyncResilientNeo4jDriver, artist_id: str) -> dict[str, Any] | None:
-    """Get basic artist info (id, name) for existence check."""
-    cypher = """
+    """Get basic artist info (id, name) for existence check; an artist Discogs removed is found, and marked."""
+    cypher = with_removed("""
     MATCH (a:Artist {id: $artist_id})
-    RETURN a.id AS artist_id, a.name AS artist_name
-    """
+    RETURN a.id AS artist_id, a.name AS artist_name, MARKS(a)
+    """)
     return await run_single(driver, cypher, artist_id=artist_id)
 
 
@@ -61,14 +62,15 @@ async def get_collaborator_page(
     several releases is walked once and the root is never re-expanded per row.
     """
     effective_depth = max(1, min(depth, MAX_COLLABORATOR_DEPTH))
-    cypher = """
+    cypher = with_removed("""
     MATCH (a:Artist {id: $artist_id})
     CALL {
         WITH a
         MATCH (a)<-[:BY]-(sampled:Release)
+        WHERE LIVE(sampled)
         WITH a, sampled LIMIT $hub_root_max_credits
         MATCH (sampled)-[:BY]->(n:Artist)
-        WHERE n <> a
+        WHERE n <> a AND LIVE(n)
         RETURN n AS collaborator, 1 AS hops, count(DISTINCT sampled) AS shared
     }
     WITH a, collect({collaborator: collaborator, hops: hops, shared: shared}) AS direct,
@@ -83,8 +85,8 @@ async def get_collaborator_page(
               AND COUNT { (bridge)<-[:BY]-() } <= $bridge_max_credits
         CALL {
             WITH a, bridge
-            MATCH (bridge)<-[:BY]-(:Release)-[:BY]->(far:Artist)
-            WHERE far <> a
+            MATCH (bridge)<-[:BY]-(via:Release)-[:BY]->(far:Artist)
+            WHERE far <> a AND LIVE(via) AND LIVE(far)
             RETURN DISTINCT far
         }
         WITH far, count(*) AS shared
@@ -107,7 +109,7 @@ async def get_collaborator_page(
                distance: r[1],
                collaboration_count: r[2]
            }] AS page
-    """
+    """)
     row = await run_single(
         driver,
         cypher,
@@ -134,18 +136,20 @@ async def get_artist_centrality(
     (falls back to degree-only if GDS is unavailable).
     """
     # First try GDS betweenness centrality
-    gds_cypher = """
+    # The degree counts edges to live neighbours only (a node of any other label is live). It expands the artist's own
+    # edges, which the collaborator match below expands anyway (docs/removed-records.md).
+    gds_cypher = with_removed("""
     MATCH (a:Artist {id: $artist_id})
-    WITH a, size([(a)-[]-() | 1]) AS degree
+    WITH a, COUNT { (a)--(neighbour) WHERE LIVE(neighbour) } AS degree
     OPTIONAL MATCH (a)<-[:BY]-(r:Release)-[:BY]->(other:Artist)
-    WHERE other <> a
+    WHERE other <> a AND LIVE(r) AND LIVE(other)
     WITH a, degree,
          count(DISTINCT other) AS collaborator_count,
          count(DISTINCT r) AS collaboration_releases
-    OPTIONAL MATCH (a)-[:MEMBER_OF]->(g)
+    OPTIONAL MATCH (a)-[:MEMBER_OF]->(g) WHERE LIVE(g)
     WITH a, degree, collaborator_count, collaboration_releases,
          count(DISTINCT g) AS group_count
-    OPTIONAL MATCH (a)-[:ALIAS_OF]->(al)
+    OPTIONAL MATCH (a)-[:ALIAS_OF]->(al) WHERE LIVE(al)
     WITH a, degree, collaborator_count, collaboration_releases,
          group_count, count(DISTINCT al) AS alias_count
     RETURN a.id AS artist_id, a.name AS artist_name,
@@ -153,14 +157,15 @@ async def get_artist_centrality(
            collaborator_count,
            collaboration_releases,
            group_count,
-           alias_count
-    """
+           alias_count,
+           MARKS(a)
+    """)
     return await run_single(driver, gds_cypher, artist_id=artist_id)
 
 
-_CLUSTER_NEIGHBOURS = """
+_CLUSTER_NEIGHBOURS = with_removed("""
 MATCH (a:Artist {id: $artist_id})<-[:BY]-(r:Release)-[:BY]->(neighbor:Artist)
-WHERE neighbor <> a
+WHERE neighbor <> a AND LIVE(r) AND LIVE(neighbor)
 WITH neighbor, count(DISTINCT r) AS shared_releases
 ORDER BY shared_releases DESC, neighbor.id
 LIMIT $limit
@@ -169,19 +174,20 @@ RETURN neighbor.id AS artist_id,
        shared_releases,
        neighbor.primary_genre AS primary_genre,
        neighbor.release_count IS NOT NULL AS genre_computed
-"""
+""")
 
 # The live equivalent of the enricher's Artist.primary_genre: the genre on most of an artist's releases, a tie going to the
 # alphabetically first genre. Run only for the neighbours that were already ranked and cut, and only where the stored
 # property is absent (not computed yet, or the artist has no genre).
-_PRIMARY_GENRE_LIVE = """
+_PRIMARY_GENRE_LIVE = with_removed("""
 UNWIND $ids AS nid
 MATCH (n:Artist {id: nid})<-[:BY]-(r:Release)-[:IS]->(g:Genre)
+WHERE LIVE(r)
 WITH n, g.name AS genre, count(r) AS genre_count
 ORDER BY n.id, genre_count DESC, genre
 WITH n, collect(genre)[0] AS primary_genre
 RETURN n.id AS artist_id, primary_genre
-"""
+""")
 
 
 async def get_artist_cluster(

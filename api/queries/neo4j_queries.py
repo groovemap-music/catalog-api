@@ -21,6 +21,7 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+import structlog
 from common import AsyncResilientNeo4jDriver
 
 from api import request_budgets
@@ -30,6 +31,11 @@ from api.queries.insights_neo4j_queries import (
     PLACEHOLDER_LABEL_NAME,
     REAL_LABELS_NAMED_LIKE_PLACEHOLDERS,
 )
+from api.queries.removed import MARKED_LABELS, mark_fields
+from api.queries.removed import cypher as with_removed
+
+
+logger = structlog.get_logger(__name__)
 
 
 # Lucene special characters that must be escaped in fulltext queries
@@ -97,6 +103,9 @@ class _AutocompleteSpec:
     # Lucene's cut keeps the first `limit` names it scored, so a tie straddling that cut drops names that the
     # rank would have put first. A ranked spec scores a wider pool and cuts after it.
     candidate_pool: int | None = None
+    # Artists and labels can be removed from Discogs (docs/removed-records.md): Lucene still holds their names, so the
+    # pool is doubled and the removed ones are dropped after the index cut, which keeps ``limit`` live names available.
+    marked: bool = False
 
 
 async def _autocomplete(
@@ -112,19 +121,22 @@ async def _autocomplete(
     # and before the length: an artist with more releases comes first. A missing property counts as 0, so
     # names without it keep the order they had.
     rank = f"{spec.rank_expression} DESC, " if spec.rank_expression else ""
-    pool = max(limit, spec.candidate_pool or limit)
-    cypher = f"""
+    pool = max(limit, spec.candidate_pool or limit) * (2 if spec.marked else 1)
+    live = "\n    WHERE LIVE(node)" if spec.marked else ""
+    cypher = with_removed(f"""
     CALL db.index.fulltext.queryNodes('{spec.index}', $query, {{limit: $pool}})
-    YIELD node, score
+    YIELD node, score{live}
     RETURN {spec.id_expression} AS id, node.name AS name, score
     ORDER BY score DESC, toLower(node.name) = $typed DESC, {rank}size(node.name), id
     LIMIT $limit
-    """
+    """)
     return await run_query(driver, cypher, query=_build_autocomplete_query(query), limit=limit, pool=pool, typed=" ".join(query.split()).lower())
 
 
-_ARTIST_AUTOCOMPLETE = _AutocompleteSpec("artist_name_fulltext", "node.id", rank_expression="coalesce(node.release_count, 0)", candidate_pool=50)
-_LABEL_AUTOCOMPLETE = _AutocompleteSpec("label_name_fulltext", "node.id")
+_ARTIST_AUTOCOMPLETE = _AutocompleteSpec(
+    "artist_name_fulltext", "node.id", rank_expression="coalesce(node.release_count, 0)", candidate_pool=50, marked=True
+)
+_LABEL_AUTOCOMPLETE = _AutocompleteSpec("label_name_fulltext", "node.id", marked=True)
 _GENRE_AUTOCOMPLETE = _AutocompleteSpec("genre_name_fulltext", "node.name")
 _STYLE_AUTOCOMPLETE = _AutocompleteSpec("style_name_fulltext", "node.name")
 
@@ -164,6 +176,14 @@ class PathTooBroadError(Exception):
         self.threshold = threshold
 
 
+class PathEndpointRemovedError(Exception):
+    """An endpoint the caller picked is a record Discogs removed: a path to it would be a fact about a withdrawn record."""
+
+    def __init__(self, endpoint_id: str) -> None:
+        super().__init__(f"path endpoint {endpoint_id!r} was removed from Discogs")
+        self.endpoint_id = endpoint_id
+
+
 class TrendsBusyError(Exception):
     """The live trends traversal is already running at its concurrency limit."""
 
@@ -185,18 +205,29 @@ async def _guard_path_hubs(
     A hub on one end alone is fine: the other end's few edges bound the first frontier. Hub to hub is the
     case that expands millions of relationships from both sides, so it is refused up front rather than
     left to run into the server timeout. A threshold of 0 disables the guard.
+
+    The same statement reads both endpoints' removed marks: an endpoint Discogs removed raises
+    :class:`PathEndpointRemovedError` rather than answering "no path", which would read as a fact about the music.
+    The degrees are the degree store's, a cost guard and not a count anyone is shown.
     """
     threshold = request_budgets.path_hub_degree()
-    if threshold <= 0:
-        return
     record = await run_single(
         driver,
-        f"MATCH {a_match}, {b_match} RETURN COUNT {{ (a)--() }} AS from_degree, COUNT {{ (b)--() }} AS to_degree",
+        with_removed(
+            f"MATCH {a_match}, {b_match} RETURN COUNT {{ (a)--() }} AS from_degree, COUNT {{ (b)--() }} AS to_degree, "
+            "REMOVED(a) AS from_removed, REMOVED(b) AS to_removed"
+        ),
         timeout=_PATH_DEGREE_TIMEOUT_SECONDS,
         from_id=from_id,
         to_id=to_id,
     )
     if not record:
+        return
+    if record.get("from_removed"):
+        raise PathEndpointRemovedError(from_id)
+    if record.get("to_removed"):
+        raise PathEndpointRemovedError(to_id)
+    if threshold <= 0:
         return
     from_degree = int(record.get("from_degree") or 0)
     to_degree = int(record.get("to_degree") or 0)
@@ -225,6 +256,9 @@ async def find_shortest_path(
     (e.g. for a clean 422 at an HTTP boundary) rather than relying solely on
     this internal clamp.
 
+    Every node on the path, endpoints included, is live (docs/removed-records.md): the path never runs through a
+    record Discogs removed, and an endpoint that is itself removed raises :class:`PathEndpointRemovedError`.
+
     ``from_type`` and ``to_type`` (e.g. "artist", "label") allow the query
     to use label-specific indexes instead of AllNodesScan.  When a type uses
     ``name`` as its identifier (Genre, Style), ``$from_id`` / ``$to_id`` are
@@ -243,16 +277,17 @@ async def find_shortest_path(
 
     await _guard_path_hubs(driver, a_match, b_match, from_id, to_id)
 
-    cypher = f"""
+    cypher = with_removed(f"""
     MATCH {a_match}, {b_match}
     MATCH p = shortestPath((a)-[:{_PATH_REL_TYPES}*..{depth}]-(b))
+    WHERE all(node IN nodes(p) WHERE LIVE(node))
     RETURN [node IN nodes(p) | {{
                id: coalesce(node.id, node.name),
                name: coalesce(node.name, node.title, ''),
                labels: labels(node)
            }}] AS nodes,
            [rel IN relationships(p) | type(rel)] AS rels
-    """
+    """)
     return await run_single(driver, cypher, timeout=request_budgets.path_timeout_seconds(), from_id=from_id, to_id=to_id)
 
 
@@ -296,16 +331,21 @@ async def explore_artist(driver: AsyncResilientNeo4jDriver, name: str) -> dict[s
     count_artist_aliases and expand_artist_aliases do, so an artist reachable
     through more than one category still contributes exactly one, and it moves with those edges
     rather than with a maintenance run.
+
+    A name resolves only to a live artist, and only live releases, labels and related artists count
+    (docs/removed-records.md); a removed artist is still reachable by id through :func:`get_artist_details`.
+    The stored counts are the enricher's and may still include removed releases until it excludes them.
     """
-    cypher = """
+    cypher = with_removed("""
     MATCH (a:Artist {name: $name})
+    WHERE LIVE(a)
     CALL {
         WITH a
-        OPTIONAL MATCH (a)-[:ALIAS_OF]->(alias:Artist)
+        OPTIONAL MATCH (a)-[:ALIAS_OF]->(alias:Artist) WHERE LIVE(alias)
         WITH a, collect(DISTINCT alias.id) AS alias_ids
-        OPTIONAL MATCH (a)-[:MEMBER_OF]->(grp:Artist)
+        OPTIONAL MATCH (a)-[:MEMBER_OF]->(grp:Artist) WHERE LIVE(grp)
         WITH a, alias_ids, collect(DISTINCT grp.id) AS group_ids
-        OPTIONAL MATCH (m:Artist)-[:MEMBER_OF]->(a)
+        OPTIONAL MATCH (m:Artist)-[:MEMBER_OF]->(a) WHERE LIVE(m)
         WITH alias_ids, group_ids, collect(DISTINCT m.id) AS member_ids
         UNWIND (alias_ids + group_ids + member_ids) AS related_id
         WITH DISTINCT related_id WHERE related_id IS NOT NULL
@@ -315,7 +355,7 @@ async def explore_artist(driver: AsyncResilientNeo4jDriver, name: str) -> dict[s
            a.release_count AS release_count,
            a.label_count AS label_count,
            alias_count
-    """
+    """)
     result = await run_single(driver, cypher, name=name)
     if not result:
         return None
@@ -323,11 +363,11 @@ async def explore_artist(driver: AsyncResilientNeo4jDriver, name: str) -> dict[s
         return result
 
     # Fallback: live traversal, for artists the post-import stats have not reached.
-    fallback_cypher = """
+    fallback_cypher = with_removed("""
     MATCH (a:Artist {id: $id})
-    RETURN COUNT { MATCH (r:Release)-[:BY]->(a) RETURN DISTINCT r } AS release_count,
-           COUNT { MATCH (r:Release)-[:BY]->(a), (r)-[:ON]->(l:Label) RETURN DISTINCT l } AS label_count
-    """
+    RETURN COUNT { MATCH (r:Release)-[:BY]->(a) WHERE LIVE(r) RETURN DISTINCT r } AS release_count,
+           COUNT { MATCH (r:Release)-[:BY]->(a), (r)-[:ON]->(l:Label) WHERE LIVE(r) AND LIVE(l) RETURN DISTINCT l } AS label_count
+    """)
     counts = await run_single(driver, fallback_cypher, id=result["id"])
     return {**result, "release_count": counts["release_count"], "label_count": counts["label_count"]} if counts else result
 
@@ -370,13 +410,17 @@ class AmbiguousLabelNameError(Exception):
         self.candidates = candidates
 
 
+_RESOLVE_LABEL_CYPHER = with_removed("MATCH (l:Label {name: $name}) WHERE LIVE(l) RETURN l.id AS id, l.name AS name ORDER BY l.id")
+
+
 async def resolve_label_id(driver: AsyncResilientNeo4jDriver, name: str) -> str | None:
     """The id of the one label called ``name``; ``None`` when there is none.
 
     Raises :class:`AmbiguousLabelNameError` when several labels share the name (Discogs has many), so a name
-    never merges their releases, counts or expansion.
+    never merges their releases, counts or expansion. Only live labels count: a label Discogs removed neither
+    answers to its name nor makes a live label's name ambiguous (docs/removed-records.md).
     """
-    matches = await run_query(driver, "MATCH (l:Label {name: $name}) RETURN l.id AS id, l.name AS name ORDER BY l.id", name=name)
+    matches = await run_query(driver, _RESOLVE_LABEL_CYPHER, name=name)
     if not matches:
         return None
     if len(matches) > 1:
@@ -397,22 +441,26 @@ async def explore_label(driver: AsyncResilientNeo4jDriver, name: str, label_id: 
     a 1.2M DB-hit traversal with a single property read (~3 DB hits).
     Falls back to live traversal if pre-computed properties are absent.
 
-    The label is identified by ``label_id`` when given, else by ``name`` when exactly one label has it
-    (:class:`AmbiguousLabelNameError` when several do).
+    The label is identified by ``label_id`` when given, else by ``name`` when exactly one live label has it
+    (:class:`AmbiguousLabelNameError` when several do). A label picked by id is answered even when Discogs
+    removed it, marked with ``removed_from_discogs`` and ``removed_in_dump``; the live counts leave removed
+    releases and artists out (docs/removed-records.md).
     """
     label_id = await _label_id(driver, name, label_id)
     if label_id is None:
         return None
-    cypher = """
+    cypher = with_removed("""
     MATCH (l:Label {id: $id})
     RETURN l.id AS id, l.name AS name,
            l.release_count AS release_count,
            l.artist_count AS artist_count,
-           l.genre_count AS genre_count
-    """
+           l.genre_count AS genre_count,
+           MARKS(l)
+    """)
     result = await run_single(driver, cypher, id=label_id)
     if not result:
         return None
+    marked = mark_fields(result)
 
     # If pre-computed stats exist, return them directly
     if result.get("release_count") is not None:
@@ -422,15 +470,16 @@ async def explore_label(driver: AsyncResilientNeo4jDriver, name: str, label_id: 
             "release_count": result["release_count"],
             "artist_count": result.get("artist_count") or 0,
             "genre_count": result.get("genre_count") or 0,
+            **marked,
         }
 
     # Fallback: live traversal (for labels without pre-computed stats)
-    fallback_cypher = """
+    fallback_cypher = with_removed("""
     MATCH (l:Label {id: $id})
-    CALL {
-        WITH l
+    CALL (l) {
         MATCH (l)<-[:ON]-(r:Release)
-        OPTIONAL MATCH (r)-[:BY]->(a:Artist)
+        WHERE LIVE(r)
+        OPTIONAL MATCH (r)-[:BY]->(a:Artist) WHERE LIVE(a)
         OPTIONAL MATCH (r)-[:IS]->(g:Genre)
         RETURN count(DISTINCT r) AS release_count,
                count(DISTINCT a) AS artist_count,
@@ -438,8 +487,9 @@ async def explore_label(driver: AsyncResilientNeo4jDriver, name: str, label_id: 
     }
     RETURN l.id AS id, l.name AS name,
            release_count, artist_count, genre_count
-    """
-    return await run_single(driver, fallback_cypher, id=label_id)
+    """)
+    counted = await run_single(driver, fallback_cypher, id=label_id)
+    return {**counted, **marked} if counted else None
 
 
 async def explore_style(driver: AsyncResilientNeo4jDriver, name: str) -> dict[str, Any] | None:
@@ -484,11 +534,15 @@ async def explore_style(driver: AsyncResilientNeo4jDriver, name: str) -> dict[st
 # already safe; these were not.
 
 
-def _year_filter(before_year: int | None, *, compact: bool = False) -> str:
-    if not before_year:
+def _year_filter(before_year: int | None, *, compact: bool = False, live: tuple[str, ...] = ()) -> str:
+    """The WHERE clause of an expansion or count: every node in ``live`` not removed, and the year bound."""
+    conditions = [f"LIVE({var})" for var in live]
+    if before_year:
+        conditions.append("r.year <= $before_year AND r.year > 0")
+    if not conditions:
         return ""
     prefix = " " if compact else "\n    "
-    return f"{prefix}WHERE r.year <= $before_year AND r.year > 0"
+    return f"{prefix}WHERE {' AND '.join(conditions)}"
 
 
 def _query_params(
@@ -514,6 +568,9 @@ class _AggregateExpandSpec:
     match_clause: str
     return_clause: str
     key: str = "name"  # the query parameter the match clause reads: "id" for a label, whose id is unique
+    # The variables that must be live (docs/removed-records.md): the release, the grouped node when it can be removed,
+    # and a center matched by name (by name only live nodes answer). A label center matched by id is not filtered.
+    live: tuple[str, ...] = ("r",)
 
 
 async def _expand_aggregate(
@@ -525,27 +582,30 @@ async def _expand_aggregate(
     *,
     before_year: int | None,
 ) -> list[dict[str, Any]]:
-    cypher = f"""
-    MATCH {spec.match_clause}{_year_filter(before_year)}
+    cypher = with_removed(f"""
+    MATCH {spec.match_clause}{_year_filter(before_year, live=spec.live)}
     RETURN {spec.return_clause}
     ORDER BY release_count DESC, id
     SKIP $offset
     LIMIT $limit
-    """
+    """)
     return await run_query(driver, cypher, **_query_params(name, before_year=before_year, limit=limit, offset=offset, key=spec.key))
 
 
 _ARTIST_LABELS_EXPAND = _AggregateExpandSpec(
     "(r:Release)-[:BY]->(a:Artist {name: $name}), (r)-[:ON]->(l:Label)",
     "l.id AS id, l.name AS name, 'label' AS type, count(DISTINCT r) AS release_count",
+    live=("r", "a", "l"),
 )
 _GENRE_ARTISTS_EXPAND = _AggregateExpandSpec(
     "(r:Release)-[:IS]->(g:Genre {name: $name}), (r)-[:BY]->(a:Artist)",
     "a.id AS id, a.name AS name, 'artist' AS type, count(r) AS release_count",
+    live=("r", "a"),
 )
 _GENRE_LABELS_EXPAND = _AggregateExpandSpec(
     "(r:Release)-[:IS]->(g:Genre {name: $name}), (r)-[:ON]->(l:Label)",
     "l.id AS id, l.name AS name, 'label' AS type, count(DISTINCT r) AS release_count",
+    live=("r", "l"),
 )
 _GENRE_STYLES_EXPAND = _AggregateExpandSpec(
     "(r:Release)-[:IS]->(g:Genre {name: $name}), (r)-[:IS]->(s:Style)",
@@ -555,6 +615,7 @@ _LABEL_ARTISTS_EXPAND = _AggregateExpandSpec(
     "(r:Release)-[:ON]->(l:Label {id: $id}), (r)-[:BY]->(a:Artist)",
     "a.id AS id, a.name AS name, 'artist' AS type, count(DISTINCT r) AS release_count",
     key="id",
+    live=("r", "a"),
 )
 _LABEL_GENRES_EXPAND = _AggregateExpandSpec(
     "(r:Release)-[:ON]->(l:Label {id: $id}), (r)-[:IS]->(g:Genre)",
@@ -564,10 +625,12 @@ _LABEL_GENRES_EXPAND = _AggregateExpandSpec(
 _STYLE_ARTISTS_EXPAND = _AggregateExpandSpec(
     "(r:Release)-[:IS]->(s:Style {name: $name}), (r)-[:BY]->(a:Artist)",
     "a.id AS id, a.name AS name, 'artist' AS type, count(r) AS release_count",
+    live=("r", "a"),
 )
 _STYLE_LABELS_EXPAND = _AggregateExpandSpec(
     "(r:Release)-[:IS]->(s:Style {name: $name}), (r)-[:ON]->(l:Label)",
     "l.id AS id, l.name AS name, 'label' AS type, count(DISTINCT r) AS release_count",
+    live=("r", "l"),
 )
 _STYLE_GENRES_EXPAND = _AggregateExpandSpec(
     "(r:Release)-[:IS]->(s:Style {name: $name}), (r)-[:IS]->(g:Genre)",
@@ -576,22 +639,30 @@ _STYLE_GENRES_EXPAND = _AggregateExpandSpec(
 
 
 async def _expand_releases(
-    driver: AsyncResilientNeo4jDriver, match_clause: str, name: str, limit: int, offset: int, *, before_year: int | None = None, key: str = "name"
+    driver: AsyncResilientNeo4jDriver,
+    match_clause: str,
+    name: str,
+    limit: int,
+    offset: int,
+    *,
+    before_year: int | None = None,
+    key: str = "name",
+    live: tuple[str, ...] = ("r",),
 ) -> list[dict[str, Any]]:
-    """Get paginated releases matching a MATCH clause (shared by artist/genre/label/style)."""
+    """Get paginated live releases matching a MATCH clause (shared by artist/genre/label/style)."""
     # With before_year the filter keeps only 0 < year <= before_year, so no year is null and
     # ``year IS NULL ASC, year DESC, id`` is exactly ``r.year DESC, r.id``. Ordering by the
     # properties themselves lets Neo4j keep a bounded top-N instead of sorting every release
     # (Brass & Military: 8.6 s and 336 MB before; Rock: 336 MB).
     order_by = "r.year DESC, r.id" if before_year else "year IS NULL ASC, year DESC, id"
-    cypher = f"""
-    MATCH {match_clause}{_year_filter(before_year)}
+    cypher = with_removed(f"""
+    MATCH {match_clause}{_year_filter(before_year, live=live)}
     RETURN r.id AS id, r.title AS name, 'release' AS type,
            CASE WHEN r.year > 0 THEN r.year ELSE null END AS year
     ORDER BY {order_by}
     SKIP $offset
     LIMIT $limit
-    """
+    """)
     return await run_query(driver, cypher, **_query_params(name, before_year=before_year, limit=limit, offset=offset, key=key))
 
 
@@ -599,7 +670,9 @@ async def expand_artist_releases(
     driver: AsyncResilientNeo4jDriver, artist_name: str, limit: int = 50, offset: int = 0, *, before_year: int | None = None
 ) -> list[dict[str, Any]]:
     """Get releases by an artist."""
-    return await _expand_releases(driver, "(r:Release)-[:BY]->(a:Artist {name: $name})", artist_name, limit, offset, before_year=before_year)
+    return await _expand_releases(
+        driver, "(r:Release)-[:BY]->(a:Artist {name: $name})", artist_name, limit, offset, before_year=before_year, live=("r", "a")
+    )
 
 
 async def expand_artist_labels(
@@ -622,13 +695,14 @@ async def expand_artist_aliases(
     Note: before_year is accepted for API consistency but intentionally ignored —
     aliases are timeless relationships, not bound to release years.
     """
-    cypher = """
+    cypher = with_removed("""
     MATCH (a:Artist {name: $name})
-    OPTIONAL MATCH (a)-[:ALIAS_OF]->(alias:Artist)
+    WHERE LIVE(a)
+    OPTIONAL MATCH (a)-[:ALIAS_OF]->(alias:Artist) WHERE LIVE(alias)
     WITH a, collect(DISTINCT {id: alias.id, name: alias.name, type: 'artist'}) AS aliases
-    OPTIONAL MATCH (a)-[:MEMBER_OF]->(grp:Artist)
+    OPTIONAL MATCH (a)-[:MEMBER_OF]->(grp:Artist) WHERE LIVE(grp)
     WITH a, aliases, collect(DISTINCT {id: grp.id, name: grp.name, type: 'artist'}) AS groups
-    OPTIONAL MATCH (m:Artist)-[:MEMBER_OF]->(a)
+    OPTIONAL MATCH (m:Artist)-[:MEMBER_OF]->(a) WHERE LIVE(m)
     WITH aliases, groups, collect(DISTINCT {id: m.id, name: m.name, type: 'artist'}) AS members
     UNWIND (aliases + groups + members) AS item
     WITH item WHERE item.id IS NOT NULL
@@ -636,7 +710,7 @@ async def expand_artist_aliases(
     ORDER BY id
     SKIP $offset
     LIMIT $limit
-    """
+    """)
     return await run_query(driver, cypher, name=artist_name, limit=limit, offset=offset)
 
 
@@ -754,7 +828,11 @@ class _CountSpec:
     compact: bool = False
     key: str = "name"  # the query parameter the match clause reads: "id" for a label, whose id is unique
     # ("Genre", "artist_count"): the node label and the enricher-written property that holds this count.
+    # The stored count is the enricher's, and until it leaves removed records out it can be higher than the live list
+    # (docs/removed-records.md); paging never relies on it (the expand route reads one row past the page).
     stored: tuple[str, str] | None = None
+    # The variables that must be live, as in the matching _AggregateExpandSpec, so the live count equals the list.
+    live: tuple[str, ...] = ("r",)
 
 
 async def _count(
@@ -771,29 +849,39 @@ async def _count(
         if row is not None and row["total"] is not None:
             return int(row["total"])
         # Node absent or the property not written yet: count live, as before.
-    year_filter = _year_filter(before_year, compact=spec.compact)
+    year_filter = _year_filter(before_year, compact=spec.compact, live=spec.live)
     if spec.compact:
-        cypher = f"MATCH {spec.match_clause}{year_filter} RETURN count(DISTINCT {spec.target}) AS total"
+        cypher = with_removed(f"MATCH {spec.match_clause}{year_filter} RETURN count(DISTINCT {spec.target}) AS total")
     else:
-        cypher = f"""
+        cypher = with_removed(f"""
     MATCH {spec.match_clause}{year_filter}
     RETURN count(DISTINCT {spec.target}) AS total
-    """
+    """)
     return await run_count(driver, cypher, **_query_params(name, before_year=before_year, key=spec.key))
 
 
-_ARTIST_RELEASES_COUNT = _CountSpec("(r:Release)-[:BY]->(a:Artist {name: $name})", "r", compact=True)
-_ARTIST_LABELS_COUNT = _CountSpec("(r:Release)-[:BY]->(a:Artist {name: $name}), (r)-[:ON]->(l:Label)", "l")
+_ARTIST_RELEASES_COUNT = _CountSpec("(r:Release)-[:BY]->(a:Artist {name: $name})", "r", compact=True, live=("r", "a"))
+_ARTIST_LABELS_COUNT = _CountSpec("(r:Release)-[:BY]->(a:Artist {name: $name}), (r)-[:ON]->(l:Label)", "l", live=("r", "a", "l"))
 _GENRE_RELEASES_COUNT = _CountSpec("(r:Release)-[:IS]->(g:Genre {name: $name})", "r", compact=True, stored=("Genre", "release_count"))
-_GENRE_ARTISTS_COUNT = _CountSpec("(r:Release)-[:IS]->(g:Genre {name: $name}), (r)-[:BY]->(a:Artist)", "a", stored=("Genre", "artist_count"))
-_GENRE_LABELS_COUNT = _CountSpec("(r:Release)-[:IS]->(g:Genre {name: $name}), (r)-[:ON]->(l:Label)", "l", stored=("Genre", "label_count"))
+_GENRE_ARTISTS_COUNT = _CountSpec(
+    "(r:Release)-[:IS]->(g:Genre {name: $name}), (r)-[:BY]->(a:Artist)", "a", stored=("Genre", "artist_count"), live=("r", "a")
+)
+_GENRE_LABELS_COUNT = _CountSpec(
+    "(r:Release)-[:IS]->(g:Genre {name: $name}), (r)-[:ON]->(l:Label)", "l", stored=("Genre", "label_count"), live=("r", "l")
+)
 _GENRE_STYLES_COUNT = _CountSpec("(r:Release)-[:IS]->(g:Genre {name: $name}), (r)-[:IS]->(s:Style)", "s", stored=("Genre", "style_count"))
 _LABEL_RELEASES_COUNT = _CountSpec("(r:Release)-[:ON]->(l:Label {id: $id})", "r", compact=True, key="id", stored=("Label", "release_count"))
-_LABEL_ARTISTS_COUNT = _CountSpec("(r:Release)-[:ON]->(l:Label {id: $id}), (r)-[:BY]->(a:Artist)", "a", key="id", stored=("Label", "artist_count"))
+_LABEL_ARTISTS_COUNT = _CountSpec(
+    "(r:Release)-[:ON]->(l:Label {id: $id}), (r)-[:BY]->(a:Artist)", "a", key="id", stored=("Label", "artist_count"), live=("r", "a")
+)
 _LABEL_GENRES_COUNT = _CountSpec("(r:Release)-[:ON]->(l:Label {id: $id}), (r)-[:IS]->(g:Genre)", "g", key="id", stored=("Label", "genre_count"))
 _STYLE_RELEASES_COUNT = _CountSpec("(r:Release)-[:IS]->(s:Style {name: $name})", "r", compact=True, stored=("Style", "release_count"))
-_STYLE_ARTISTS_COUNT = _CountSpec("(r:Release)-[:IS]->(s:Style {name: $name}), (r)-[:BY]->(a:Artist)", "a", stored=("Style", "artist_count"))
-_STYLE_LABELS_COUNT = _CountSpec("(r:Release)-[:IS]->(s:Style {name: $name}), (r)-[:ON]->(l:Label)", "l", stored=("Style", "label_count"))
+_STYLE_ARTISTS_COUNT = _CountSpec(
+    "(r:Release)-[:IS]->(s:Style {name: $name}), (r)-[:BY]->(a:Artist)", "a", stored=("Style", "artist_count"), live=("r", "a")
+)
+_STYLE_LABELS_COUNT = _CountSpec(
+    "(r:Release)-[:IS]->(s:Style {name: $name}), (r)-[:ON]->(l:Label)", "l", stored=("Style", "label_count"), live=("r", "l")
+)
 _STYLE_GENRES_COUNT = _CountSpec("(r:Release)-[:IS]->(s:Style {name: $name}), (r)-[:IS]->(g:Genre)", "g", stored=("Style", "genre_count"))
 
 
@@ -816,18 +904,19 @@ async def count_artist_aliases(driver: AsyncResilientNeo4jDriver, artist_name: s
     returns for it — otherwise pagination's `total` disagrees with the
     enumerable row count.
     """
-    cypher = """
+    cypher = with_removed("""
     MATCH (a:Artist {name: $name})
-    OPTIONAL MATCH (a)-[:ALIAS_OF]->(alias:Artist)
+    WHERE LIVE(a)
+    OPTIONAL MATCH (a)-[:ALIAS_OF]->(alias:Artist) WHERE LIVE(alias)
     WITH a, collect(DISTINCT alias.id) AS alias_ids
-    OPTIONAL MATCH (a)-[:MEMBER_OF]->(grp:Artist)
+    OPTIONAL MATCH (a)-[:MEMBER_OF]->(grp:Artist) WHERE LIVE(grp)
     WITH a, alias_ids, collect(DISTINCT grp.id) AS group_ids
-    OPTIONAL MATCH (m:Artist)-[:MEMBER_OF]->(a)
+    OPTIONAL MATCH (m:Artist)-[:MEMBER_OF]->(a) WHERE LIVE(m)
     WITH alias_ids, group_ids, collect(DISTINCT m.id) AS member_ids
     UNWIND (alias_ids + group_ids + member_ids) AS related_id
     WITH DISTINCT related_id WHERE related_id IS NOT NULL
     RETURN count(related_id) AS total
-    """
+    """)
     return await run_count(driver, cypher, name=artist_name)
 
 
@@ -904,21 +993,27 @@ async def count_style_genres(driver: AsyncResilientNeo4jDriver, style_name: str,
 # --- Node Details ---
 
 
+_ARTIST_DETAILS_CYPHER = with_removed("""
+MATCH (a:Artist {id: $id})
+OPTIONAL MATCH (r:Release)-[:BY]->(a) WHERE LIVE(r)
+OPTIONAL MATCH (r)-[:IS]->(g:Genre)
+OPTIONAL MATCH (r)-[:IS]->(s:Style)
+WITH a, count(DISTINCT r) AS release_count,
+     collect(DISTINCT g.name) AS genres,
+     collect(DISTINCT s.name) AS styles
+OPTIONAL MATCH (a)-[:MEMBER_OF]->(grp:Artist) WHERE LIVE(grp)
+RETURN a.id AS id, a.name AS name, genres, styles, release_count,
+       collect(DISTINCT grp.name) AS groups, MARKS(a)
+""")
+
+
 async def get_artist_details(driver: AsyncResilientNeo4jDriver, node_id: str) -> dict[str, Any] | None:
-    """Get full details for an artist node."""
-    cypher = """
-    MATCH (a:Artist {id: $id})
-    OPTIONAL MATCH (r:Release)-[:BY]->(a)
-    OPTIONAL MATCH (r)-[:IS]->(g:Genre)
-    OPTIONAL MATCH (r)-[:IS]->(s:Style)
-    WITH a, count(DISTINCT r) AS release_count,
-         collect(DISTINCT g.name) AS genres,
-         collect(DISTINCT s.name) AS styles
-    OPTIONAL MATCH (a)-[:MEMBER_OF]->(grp:Artist)
-    RETURN a.id AS id, a.name AS name, genres, styles, release_count,
-           collect(DISTINCT grp.name) AS groups
+    """Get full details for an artist node, by id.
+
+    A lookup by id answers for an artist Discogs removed too, marked with ``removed_from_discogs`` and
+    ``removed_in_dump``. Its counts, genres, styles and groups come from live records only.
     """
-    return await run_single(driver, cypher, id=node_id)
+    return await run_single(driver, _ARTIST_DETAILS_CYPHER, id=node_id)
 
 
 async def get_release_details(driver: AsyncResilientNeo4jDriver, node_id: str) -> dict[str, Any] | None:
@@ -928,12 +1023,15 @@ async def get_release_details(driver: AsyncResilientNeo4jDriver, node_id: str) -
     the API layer can derive a best-effort ADR 0007 ``media`` block via
     ``common.media.legacy_format_names_to_media`` when ``releases.media`` in
     PostgreSQL is unavailable or NULL.
+
+    A lookup by id answers for a release Discogs removed too, marked with ``removed_from_discogs`` and
+    ``removed_in_dump``; the artists and labels it lists are live ones.
     """
-    cypher = """
+    cypher = with_removed("""
     MATCH (r:Release {id: $id})
-    OPTIONAL MATCH (r)-[:BY]->(a:Artist)
+    OPTIONAL MATCH (r)-[:BY]->(a:Artist) WHERE LIVE(a)
     WITH r, collect(DISTINCT a.name) AS artists
-    OPTIONAL MATCH (r)-[:ON]->(l:Label)
+    OPTIONAL MATCH (r)-[:ON]->(l:Label) WHERE LIVE(l)
     WITH r, artists, collect(DISTINCT l.name) AS labels
     OPTIONAL MATCH (r)-[:IS]->(g:Genre)
     WITH r, artists, labels, collect(DISTINCT g.name) AS genres
@@ -941,14 +1039,14 @@ async def get_release_details(driver: AsyncResilientNeo4jDriver, node_id: str) -
     WITH r, artists, labels, genres, collect(DISTINCT s.name) AS styles
     RETURN r.id AS id, r.title AS name,
            CASE WHEN r.year > 0 THEN r.year ELSE null END AS year,
-           artists, labels, genres, styles, r.formats AS formats
-    """
+           artists, labels, genres, styles, r.formats AS formats, MARKS(r)
+    """)
     return await run_single(driver, cypher, id=node_id)
 
 
 # One label by id: the stored release count and the placeholder verdict. The verdict is the statement
 # /api/insights/label-longevity uses (same names, same parameters), so the two cannot disagree.
-_LABEL_STORED_CYPHER = """
+_LABEL_STORED_CYPHER = with_removed("""
 MATCH (l:Label {id: $id})
 CALL {
   OPTIONAL MATCH (m:ExtractionCompletion)
@@ -962,20 +1060,22 @@ RETURN l.id AS id, l.name AS name, l.release_count AS release_count,
        l.total_releases AS total_releases, l.peak_decade AS peak_decade,
        maintained, stats_version,
        l.name IS NOT NULL AND (l.id IN $placeholder_ids
-         OR (l.name =~ $placeholder_name AND NOT l.id IN $real_lookalike_ids)) AS is_placeholder
-"""
+         OR (l.name =~ $placeholder_name AND NOT l.id IN $real_lookalike_ids)) AS is_placeholder,
+       MARKS(l)
+""")
 
 # The label's releases grouped by year, matched by label id so two labels with one name never mix.
 # This is the fallback for a graph the enricher has not swept (stats_version < 3): one traversal of the
 # label's releases; groups are at most a few hundred rows.
-_LABEL_YEARS_CYPHER = """
+_LABEL_YEARS_CYPHER = with_removed("""
 MATCH (l:Label {id: $id})
 CALL (l) {
   MATCH (r:Release)-[:ON]->(l)
+  WHERE LIVE(r)
   RETURN r.year AS year, count(DISTINCT r) AS releases
 }
 RETURN year, releases
-"""
+""")
 
 
 # discogs-graph-enricher v0.8.0 stores the longevity fields on every Label (stats_version 3): total_releases (year > 0) is
@@ -1042,6 +1142,9 @@ async def get_label_details(driver: AsyncResilientNeo4jDriver, node_id: str) -> 
     The longevity fields are read from the Label node when the newest ``ExtractionCompletion`` has
     ``stats_version`` >= 3 and the label has ``total_releases``, else computed live. ``release_count`` stays the
     enricher's stored count (every release, dated or not) and is only counted from the traversal when not stored.
+    A label Discogs removed is answered, marked with ``removed_from_discogs`` and ``removed_in_dump``; the live
+    traversal counts live releases only, and the stored values may still count removed ones until the enricher
+    leaves them out (docs/removed-records.md).
     """
     stored = await run_single(
         driver,
@@ -1054,6 +1157,7 @@ async def get_label_details(driver: AsyncResilientNeo4jDriver, node_id: str) -> 
     if stored is None:
         return None
     base = {key: stored[key] for key in ("id", "name", "release_count", "is_placeholder")}
+    base.update(mark_fields(stored))
     base.update(_stored_label_rank(stored))
     longevity = _stored_label_longevity(stored)
     if longevity is not None and base["release_count"] is not None:
@@ -1073,12 +1177,12 @@ async def get_genre_details(driver: AsyncResilientNeo4jDriver, node_id: str) -> 
     )
     if stored is None or stored["artist_count"] is not None:
         return stored  # absent, or the enricher's count: no traversal
-    cypher = """
+    cypher = with_removed("""
     MATCH (g:Genre {name: $id})
-    OPTIONAL MATCH (r:Release)-[:IS]->(g), (r)-[:BY]->(a:Artist)
+    OPTIONAL MATCH (r:Release)-[:IS]->(g), (r)-[:BY]->(a:Artist) WHERE LIVE(r) AND LIVE(a)
     WITH g, count(DISTINCT a) AS artist_count
     RETURN g.name AS id, g.name AS name, artist_count
-    """
+    """)
     return await run_single(driver, cypher, id=node_id)
 
 
@@ -1091,12 +1195,12 @@ async def get_style_details(driver: AsyncResilientNeo4jDriver, node_id: str) -> 
     )
     if stored is None or stored["artist_count"] is not None:
         return stored  # absent, or the enricher's count: no traversal
-    cypher = """
+    cypher = with_removed("""
     MATCH (s:Style {name: $id})
-    OPTIONAL MATCH (r:Release)-[:IS]->(s), (r)-[:BY]->(a:Artist)
+    OPTIONAL MATCH (r:Release)-[:IS]->(s), (r)-[:BY]->(a:Artist) WHERE LIVE(r) AND LIVE(a)
     WITH s, count(DISTINCT a) AS artist_count
     RETURN s.name AS id, s.name AS name, artist_count
-    """
+    """)
     return await run_single(driver, cypher, id=node_id)
 
 
@@ -1105,13 +1209,13 @@ async def get_style_details(driver: AsyncResilientNeo4jDriver, node_id: str) -> 
 
 async def trends_artist(driver: AsyncResilientNeo4jDriver, name: str) -> list[dict[str, Any]]:
     """Get release count by year for an artist."""
-    cypher = """
+    cypher = with_removed("""
     MATCH (r:Release)-[:BY]->(a:Artist {name: $name})
-    WHERE r.year > 0
+    WHERE r.year > 0 AND LIVE(r) AND LIVE(a)
     WITH r.year AS year, count(DISTINCT r) AS count
     RETURN year, count
     ORDER BY year
-    """
+    """)
     return await run_query(driver, cypher, name=name)
 
 
@@ -1147,32 +1251,33 @@ async def _trends_genre_live(driver: AsyncResilientNeo4jDriver, name: str) -> li
     onto the release_year_index.  This reduces DB hits from 150M to ~16M
     for Electronic.
     """
-    cypher = """
+    cypher = with_removed("""
     MATCH (g:Genre {name: $name})
     CALL {
         WITH g
         MATCH (g)<-[:IS]-(r:Release)
+        WHERE LIVE(r)
         RETURN r.year AS year
     }
     WITH year WHERE year IS NOT NULL AND year > 0
     WITH year, count(*) AS count
     RETURN year, count
     ORDER BY year
-    """
+    """)
     return await _run_live_trends(driver, cypher, name=name)
 
 
 # One label's releases grouped by year, matched by label id so labels sharing a name never merge.
-_TRENDS_LABEL_CYPHER = """
+_TRENDS_LABEL_CYPHER = with_removed("""
 MATCH (l:Label {id: $id})
 CALL (l) {
   MATCH (r:Release)-[:ON]->(l)
-  WHERE r.year > 0
+  WHERE r.year > 0 AND LIVE(r)
   RETURN r.year AS year, count(DISTINCT r) AS count
 }
 RETURN year, count
 ORDER BY year
-"""
+""")
 
 
 async def trends_label(driver: AsyncResilientNeo4jDriver, name: str, label_id: str | None = None) -> list[dict[str, Any]]:
@@ -1194,18 +1299,19 @@ async def _trends_style_live(driver: AsyncResilientNeo4jDriver, name: str) -> li
     Uses CALL {} barrier with post-expansion year filter to force
     style-first traversal (see trends_genre for rationale).
     """
-    cypher = """
+    cypher = with_removed("""
     MATCH (s:Style {name: $name})
     CALL {
         WITH s
         MATCH (s)<-[:IS]-(r:Release)
+        WHERE LIVE(r)
         RETURN r.year AS year
     }
     WITH year WHERE year IS NOT NULL AND year > 0
     WITH year, count(*) AS count
     RETURN year, count
     ORDER BY year
-    """
+    """)
     return await _run_live_trends(driver, cypher, name=name)
 
 
@@ -1259,22 +1365,22 @@ async def get_year_range(driver: AsyncResilientNeo4jDriver) -> dict[str, int] | 
     Uses two indexed seeks (ORDER BY + LIMIT 1) instead of scanning all
     releases, leveraging the release_year_index for O(1) lookups.
     """
-    cypher = """
+    cypher = with_removed("""
     CALL {
-        MATCH (r:Release) WHERE r.year > 0
+        MATCH (r:Release) WHERE r.year > 0 AND LIVE(r)
         RETURN r.year AS year
         ORDER BY r.year ASC
         LIMIT 1
     }
     WITH year AS min_year
     CALL {
-        MATCH (r:Release) WHERE r.year > 0
+        MATCH (r:Release) WHERE r.year > 0 AND LIVE(r)
         RETURN r.year AS year
         ORDER BY r.year DESC
         LIMIT 1
     }
     RETURN min_year, year AS max_year
-    """
+    """)
     return await run_single(driver, cypher)
 
 
@@ -1407,8 +1513,50 @@ TRENDS_DISPATCH: dict[str, Any] = {
 }
 
 
+# Which marked labels have a range index on ``removed_from_discogs``. Asked of the schema, never by trying the count: without the
+# index the count is a scan of every node of the label (19M releases on lux), which is what this check exists to avoid.
+_REMOVED_INDEXES_CYPHER = """
+SHOW RANGE INDEXES YIELD labelsOrTypes, properties, state, entityType
+WHERE entityType = 'NODE' AND state = 'ONLINE' AND properties = ['removed_from_discogs']
+RETURN labelsOrTypes[0] AS label
+"""
+_REMOVED_COUNT_CYPHER = "MATCH (n:%(label)s) WHERE n.removed_from_discogs = true RETURN count(n) AS total"
+_removed_index_warned = False
+
+
+async def count_removed(driver: AsyncResilientNeo4jDriver, labels: tuple[str, ...] = MARKED_LABELS) -> dict[str, int | None]:
+    """How many nodes of each label Discogs removed, ``None`` for a label with no index on the mark.
+
+    The count store answers ``count(n)`` for a label in constant time but cannot filter, so a live total is the store's
+    total minus this. Each count is an index seek over the removed nodes alone, and is run only for a label whose
+    ``removed_from_discogs`` range index is online (database-schema owns the index). A label without one gets ``None``
+    and the caller keeps the store's total, which then still counts removed records; that is logged once per process.
+    """
+    global _removed_index_warned
+    try:
+        indexed = {row["label"] for row in await run_query(driver, _REMOVED_INDEXES_CYPHER)}
+    except Exception:  # an older server or a restricted role: same as no index
+        indexed = set()
+    missing = [label for label in labels if label not in indexed]
+    if missing and not _removed_index_warned:
+        _removed_index_warned = True
+        logger.warning("⚠️ No removed_from_discogs index: node totals still count records Discogs removed", labels=missing)
+    counts: dict[str, int | None] = dict.fromkeys(labels)
+    for label in labels:
+        if label in indexed:
+            counts[label] = await run_count(driver, _REMOVED_COUNT_CYPHER % {"label": label})
+    return counts
+
+
+_GRAPH_STATS_LABELS = {"artists": "Artist", "labels": "Label", "releases": "Release", "masters": "Master"}
+
+
 async def get_graph_stats(driver: AsyncResilientNeo4jDriver) -> dict[str, int]:
-    """Return aggregate node counts for each entity type in the graph."""
+    """Return aggregate node counts for each entity type in the graph.
+
+    Artists, labels, releases and masters count live records: the count store's total minus the records Discogs
+    removed, when the ``removed_from_discogs`` index lets those be counted cheaply (see :func:`count_removed`).
+    """
     cypher = """
     CALL {
         MATCH (a:Artist) WITH count(a) AS cnt RETURN 'artists' AS label, cnt
@@ -1425,5 +1573,9 @@ async def get_graph_stats(driver: AsyncResilientNeo4jDriver) -> dict[str, int]:
     }
     RETURN label, cnt
     """
-    records = await run_query(driver, cypher)
-    return {r["label"]: int(r["cnt"]) for r in records}
+    records, removed = await asyncio.gather(run_query(driver, cypher), count_removed(driver))
+    totals = {r["label"]: int(r["cnt"]) for r in records}
+    for key, label in _GRAPH_STATS_LABELS.items():
+        if key in totals and removed.get(label):
+            totals[key] = max(0, totals[key] - int(removed[label] or 0))
+    return totals

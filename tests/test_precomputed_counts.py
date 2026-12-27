@@ -144,6 +144,8 @@ async def test_label_details_add_longevity_and_keep_the_stored_count() -> None:
         "years_active": 13,
         "total_releases": 20,  # dated releases only, as in label-longevity
         "peak_decade": 2000,  # the 2000s hold 10 releases, the 1990s 5 + 3
+        "removed_from_discogs": False,
+        "removed_in_dump": None,
     }
     assert single.call_args.kwargs["id"] == "7"
     assert query.call_args.kwargs["id"] == "7"  # by id, never by name
@@ -250,6 +252,8 @@ async def test_swept_label_reads_the_stored_longevity_without_a_traversal() -> N
         "longevity_rank": None,
         "longevity_rank_of": None,
         **_SWEPT,
+        "removed_from_discogs": False,
+        "removed_in_dump": None,
     }
 
 
