@@ -161,7 +161,7 @@ def config(services: Services) -> ApiConfig:
         postgres_username=POSTGRES_USER,
         postgres_password=POSTGRES_PASSWORD,
         postgres_database=POSTGRES_DB,
-        jwt_secret_key="test-jwt-secret-for-unit-tests",  # noqa: S106 - the conftest test secret
+        jwt_secret_key="test-jwt-secret-for-unit-tests-padded",  # noqa: S106 - the conftest test secret
         valkey_url=f"valkey://{services.valkey.host}:{services.valkey.port}/0",
         jwt_expire_minutes=30,
         encryption_master_key=_TEST_MASTER_KEY,

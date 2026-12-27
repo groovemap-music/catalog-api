@@ -16,6 +16,8 @@ from common.config import (
     valkey_tls_query,
 )
 
+from api.auth import decode_master_key
+
 
 DEFAULT_FUSION_ALPHA = 0.8  # gm-analytics-engine-8ts dev-selected weight on the embedding cosine
 DEFAULT_INSIGHTS_BASE_URL = "http://insights:8008"
@@ -71,6 +73,28 @@ def get_cache_valkey_url() -> str | None:
     tls = valkey_tls_query()
     scheme = "valkeys" if tls else "valkey"
     return f"{scheme}://{auth}{host}:{port}/{valkey_db()}{tls}"
+
+
+JWT_SECRET_MIN_BYTES = 32
+JWT_SECRET_HINT = "python -c 'import secrets; print(secrets.token_hex(32))'"  # noqa: S105 - a command, not a secret
+# The example value in docs/configuration.md.
+JWT_SECRET_PLACEHOLDER = "replace-with-at-least-32-random-bytes"  # noqa: S105 - a published placeholder, not a secret
+# The development value deployment's base docker-compose.yml sets. It is long enough to start (refusing it would
+# stop the documented quick start), so it is warned about at every start instead.
+JWT_SECRET_DEV_PREFIX = "dev-secret-"  # noqa: S105
+
+
+def check_jwt_secret(secret: str) -> None:
+    """Refuse a signing secret that is too short or is the documented placeholder; the message never holds the value."""
+    if len(secret.encode("utf-8")) < JWT_SECRET_MIN_BYTES:
+        raise ValueError(f"JWT_SECRET_KEY must be at least {JWT_SECRET_MIN_BYTES} bytes long; generate one with: {JWT_SECRET_HINT}")
+    if secret == JWT_SECRET_PLACEHOLDER:
+        raise ValueError(f"JWT_SECRET_KEY is the placeholder from the documentation, which is public; generate a real one with: {JWT_SECRET_HINT}")
+
+
+def is_published_dev_jwt_secret(secret: str) -> bool:
+    """Whether ``secret`` is the throwaway development value shipped in the deployment compose file."""
+    return secret.startswith(JWT_SECRET_DEV_PREFIX)
 
 
 @dataclass(frozen=True)
@@ -166,6 +190,11 @@ class ApiConfig:
         if missing_vars:
             raise ValueError(f"Missing required environment variables: {', '.join(missing_vars)}")
 
+        check_jwt_secret(cast("str", jwt_secret_key))
+        encryption_master_key = get_secret("ENCRYPTION_MASTER_KEY") or None
+        if encryption_master_key is not None:
+            decode_master_key(encryption_master_key)  # a malformed key stops the start: it never falls back to clear text
+
         jwt_algorithm = getenv("JWT_ALGORITHM", "HS256")
         if jwt_algorithm != "HS256":
             raise ValueError(f"Unsupported JWT algorithm: {jwt_algorithm}. Only HS256 is supported.")
@@ -193,7 +222,7 @@ class ApiConfig:
             cors_origins=cors_origins,
             snapshot_ttl_days=_env_int("SNAPSHOT_TTL_DAYS", 28),
             snapshot_max_nodes=_env_int("SNAPSHOT_MAX_NODES", 100),
-            encryption_master_key=get_secret("ENCRYPTION_MASTER_KEY") or None,
+            encryption_master_key=encryption_master_key,
             insights_internal_secret=get_secret("INSIGHTS_INTERNAL_SECRET") or None,
             insights_base_url=(getenv("INSIGHTS_BASE_URL") or DEFAULT_INSIGHTS_BASE_URL).strip().rstrip("/"),
             registration_enabled=_env_bool("REGISTRATION_ENABLED"),

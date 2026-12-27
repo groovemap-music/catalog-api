@@ -235,7 +235,7 @@ class TestNLQQuery:
             mock_engine.run = AsyncMock(return_value=mock_result)
             nlq_router._engine = mock_engine
             nlq_router._valkey = None  # No caching for auth requests
-            nlq_router._jwt_secret = "test-jwt-secret-for-unit-tests"
+            nlq_router._jwt_secret = "test-jwt-secret-for-unit-tests-padded"
 
             response = test_client.post("/api/nlq/query", json={"query": "how many records do I have?"}, headers=auth_headers)
         finally:

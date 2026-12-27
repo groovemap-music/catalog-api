@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import binascii
 import hashlib
 import hmac
 import json
@@ -311,15 +312,38 @@ def encrypt_oauth_token(token: str, key: str) -> str:
     return f.encrypt(token.encode("utf-8")).decode("ascii")
 
 
-def decrypt_oauth_token(token: str, key: str | None) -> str:
-    """Decrypt an OAuth token.
+# A Fernet token is url-safe base64 of: version byte 0x80, 8-byte timestamp, 16-byte IV, a whole number of
+# 16-byte AES blocks (at least one) and a 32-byte HMAC, so never under 73 bytes. A Discogs token or consumer
+# secret is a short alphanumeric string, far below that, so the structure alone tells clear from encrypted.
+_MASTER_KEY_BYTES = 32
+MASTER_KEY_HINT = "python -c 'import base64,os; print(base64.urlsafe_b64encode(os.urandom(32)).decode())'"
+_FERNET_VERSION = 0x80
+_FERNET_MIN_BYTES = 73
 
-    If no key is configured (no-encryption mode), returns the token as-is.
-    If a key is provided but decryption fails, raises ValueError — silent
-    fallback would return garbage or expose plaintext to callers.
+
+def is_encrypted_token(value: str | None) -> bool:
+    """Whether ``value`` is shaped like a Fernet token (as :func:`encrypt_oauth_token` writes), rather than a clear value."""
+    if not value:
+        return False
+    try:
+        raw = base64.urlsafe_b64decode(value.encode("ascii"))
+    except ValueError, binascii.Error:
+        return False
+    return len(raw) >= _FERNET_MIN_BYTES and raw[0] == _FERNET_VERSION
+
+
+def decrypt_oauth_token(token: str, key: str | None) -> str:
+    """Decrypt an OAuth token or app credential.
+
+    A value stored in clear (written before a key was set, see :func:`is_encrypted_token`) is returned as it is,
+    with or without a key, so an existing link keeps working until it is encrypted. An encrypted value that
+    cannot be decrypted (no key, the wrong key, a damaged value) raises ValueError: a silent fallback would
+    hand ciphertext or garbage to a caller.
     """
-    if not key or not token:
+    if not token or not is_encrypted_token(token):
         return token
+    if not key:
+        raise ValueError("Failed to decrypt OAuth token: ENCRYPTION_MASTER_KEY is not set")
 
     try:
         f = Fernet(key.encode("ascii"))
@@ -328,9 +352,20 @@ def decrypt_oauth_token(token: str, key: str | None) -> str:
         raise ValueError(f"Failed to decrypt OAuth token: {exc}") from exc
 
 
+def decode_master_key(master_key: str) -> bytes:
+    """The 32 bytes behind ``ENCRYPTION_MASTER_KEY`` (url-safe base64); anything else raises ValueError, never the value."""
+    try:
+        raw = base64.urlsafe_b64decode(master_key.strip().encode("ascii"))
+    except ValueError, binascii.Error:
+        raw = b""
+    if len(raw) != _MASTER_KEY_BYTES:
+        raise ValueError(f"ENCRYPTION_MASTER_KEY must be url-safe base64 of exactly {_MASTER_KEY_BYTES} bytes; generate one with: {MASTER_KEY_HINT}")
+    return raw
+
+
 def derive_encryption_key(master_key: str, info: bytes) -> str:
     """Derive a Fernet-compatible key from a master key using HKDF-SHA256."""
-    master_bytes = base64.urlsafe_b64decode(master_key)
+    master_bytes = decode_master_key(master_key)
     hkdf = _HKDF(algorithm=_hashes.SHA256(), length=32, salt=None, info=info)
     derived = hkdf.derive(master_bytes)
     return base64.urlsafe_b64encode(derived).decode("ascii")

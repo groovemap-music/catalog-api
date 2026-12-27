@@ -12,7 +12,7 @@ os.environ.setdefault("POSTGRES_HOST", "localhost:5432")
 os.environ.setdefault("POSTGRES_USERNAME", "test")
 os.environ.setdefault("POSTGRES_PASSWORD", "test")
 os.environ.setdefault("POSTGRES_DATABASE", "test")
-os.environ.setdefault("JWT_SECRET_KEY", "test-jwt-secret-for-unit-tests")
+os.environ.setdefault("JWT_SECRET_KEY", "test-jwt-secret-for-unit-tests-padded")
 os.environ.setdefault("VALKEY_HOST", "localhost")
 os.environ.setdefault("NEO4J_HOST", "bolt://localhost:7687")
 os.environ.setdefault("NEO4J_USERNAME", "neo4j")
@@ -56,9 +56,9 @@ def _tests_never_write_committed_fixtures(_committed_fixtures: dict[str, tracked
         pytest.fail("a test wrote into tests/fixtures (point it at tmp_path): " + "; ".join(found), pytrace=False)
 
 
-_TEST_MASTER_KEY = base64.urlsafe_b64encode(b"test-master-key-padded-to-32!!").decode("ascii")
+_TEST_MASTER_KEY = base64.urlsafe_b64encode(b"test-master-key-padded-to-32!!!!").decode("ascii")
 
-TEST_JWT_SECRET = "test-jwt-secret-for-unit-tests"
+TEST_JWT_SECRET = "test-jwt-secret-for-unit-tests-padded"
 TEST_USER_ID = "00000000-0000-0000-0000-000000000001"
 TEST_USER_EMAIL = "test@example.com"
 TEST_INTERNAL_SECRET = "test-internal-insights-secret"  # nosec B105
@@ -195,6 +195,7 @@ def test_api_config() -> ApiConfig:
         neo4j_password="testpassword",  # noqa: S106
         insights_internal_secret=TEST_INTERNAL_SECRET,
         registration_enabled=True,
+        encryption_master_key=_TEST_MASTER_KEY,
     )
 
 

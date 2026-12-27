@@ -9,7 +9,7 @@ from api.dependencies import configure, get_optional_user, require_admin, requir
 
 
 # Use a known JWT secret for tests
-TEST_SECRET = "test-jwt-secret-for-unit-tests"
+TEST_SECRET = "test-jwt-secret-for-unit-tests-padded"
 
 
 def _make_credentials(token: str) -> MagicMock:

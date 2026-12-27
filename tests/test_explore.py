@@ -690,7 +690,7 @@ class TestJWT:
         from tests.conftest import make_test_jwt
 
         token = make_test_jwt()
-        payload = decode_token(token, "test-jwt-secret-for-unit-tests")
+        payload = decode_token(token, "test-jwt-secret-for-unit-tests-padded")
         assert payload is not None
         assert "sub" in payload
 
@@ -722,7 +722,7 @@ class TestJWT:
 
         token = make_test_jwt(exp=1)  # Fixed epoch keeps the expiry case deterministic.
         with pytest.raises(ValueError, match="expired"):
-            decode_token(token, "test-jwt-secret-for-unit-tests")
+            decode_token(token, "test-jwt-secret-for-unit-tests-padded")
 
     def test_verify_jwt_invalid_json_body(self) -> None:
         """Cover ValueError when body is not valid JSON."""
@@ -776,7 +776,7 @@ class TestJWT:
         from tests.conftest import make_test_jwt
 
         original = dependencies_module._jwt_secret
-        dependencies_module._jwt_secret = "test-jwt-secret-for-unit-tests"
+        dependencies_module._jwt_secret = "test-jwt-secret-for-unit-tests-padded"
         try:
             creds = MagicMock()
             creds.credentials = make_test_jwt()
@@ -845,7 +845,7 @@ class TestGetOptionalUserInvalidToken:
         from api.dependencies import get_optional_user
 
         original = dependencies_module._jwt_secret
-        dependencies_module._jwt_secret = "test-jwt-secret-for-unit-tests"
+        dependencies_module._jwt_secret = "test-jwt-secret-for-unit-tests-padded"
         try:
             creds = MagicMock()
             creds.credentials = "not.a.valid.jwt"

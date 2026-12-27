@@ -43,9 +43,10 @@ up() {
     started=false
     trap '[[ "${started}" == true ]] || down >&2' EXIT
 
-    local password jwt_secret
+    local password jwt_secret master_key
     password="$(openssl rand -hex 16)"
     jwt_secret="$(openssl rand -hex 32)"
+    master_key="$(openssl rand -base64 32 | tr "+/" "-_")"
 
     docker run --detach --rm --label "${label}" --name "${postgres_container}" \
         --publish 127.0.0.1::5432 \
@@ -92,7 +93,7 @@ up() {
     export NEO4J_HOST="bolt://127.0.0.1:${published##*:}" NEO4J_USERNAME=neo4j NEO4J_PASSWORD="${password}"
     published="$(docker port "${valkey_container}" 6379/tcp | head -n 1)"
     export VALKEY_HOST=127.0.0.1 VALKEY_PORT="${published##*:}" VALKEY_PASSWORD="${password}"
-    export JWT_SECRET_KEY="${jwt_secret}" APP_BASE_URL="http://localhost:8006"
+    export JWT_SECRET_KEY="${jwt_secret}" ENCRYPTION_MASTER_KEY="${master_key}" APP_BASE_URL="http://localhost:8006"
     # No Discogs credentials, Anthropic key or Resend key is set: those features stay off.
     unset ANTHROPIC_API_KEY RESEND_API_KEY
 

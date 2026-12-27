@@ -80,6 +80,7 @@ from api import __version__
 from api.admin_auth import longest_token_lifetime_seconds
 from api.auth import CREDENTIAL_CLAIM, b64url_encode, credential_timestamp, decrypt_oauth_token, encrypt_oauth_token, get_oauth_encryption_key
 from api.config import ApiConfig
+from api.credential_encryption import check_credential_encryption
 from api.dependency_errors import install_dependency_unavailable_handler
 from api.dependency_health import STARTING, DependencyHealth, build_dependency_health, http_status_for, overall_status
 from api.genre_tree_store import run_refresh_loop as run_genre_tree_loop
@@ -103,6 +104,7 @@ from api.services.discogs import (
 )
 from api.syncer import reconcile_stale_sync_history
 from api.telemetry import instrument_valkey
+from api.validation_errors import install_validation_error_handler
 from api.valkey_errors import valkey_write_guard
 from api.valkey_keys import configure_revocable_lifetime, prepare_legacy_keys, valkey_key
 from api.valkey_routing import route_valkey
@@ -497,6 +499,7 @@ async def _start_service(_app: FastAPI) -> _LifecycleResources:
     if neo4j is not None:
         _neo4j = neo4j
     _dependency_health = build_dependency_health(pool, valkey, _neo4j)
+    await check_credential_encryption(config, pool)
     anthropic_client = _configure_routers(config, pool, valkey, _neo4j)
     if anthropic_client is not None:
         from api.nlq.config import NLQConfig  # noqa: PLC0415
@@ -708,6 +711,7 @@ def _create_application() -> FastAPI:
     application.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)  # type: ignore[arg-type]
     install_neo4j_timeout_handler(application)
     install_dependency_unavailable_handler(application)
+    install_validation_error_handler(application)
     # Added first so CORS wraps it and a browser can read the refusal.
     application.add_middleware(RequestSizeLimitMiddleware)
     application.add_middleware(
@@ -753,6 +757,17 @@ async def _get_app_config(key: str) -> str | None:
     return row["value"] if row else None
 
 
+def _require_oauth_key(config: ApiConfig) -> str:
+    """The key Discogs tokens are encrypted with; without ``ENCRYPTION_MASTER_KEY`` nothing is stored in clear, so answer 503."""
+    key = get_oauth_encryption_key(config.encryption_master_key)
+    if key is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Linking Discogs is unavailable: the operator must set ENCRYPTION_MASTER_KEY so tokens can be stored encrypted.",
+        )
+    return key
+
+
 async def _get_discogs_app_config() -> tuple[str | None, str | None]:
     """Fetch both Discogs app credentials in a single query."""
     if _pool is None:
@@ -780,6 +795,7 @@ async def authorize_discogs(
             detail="Service not ready",
         )
 
+    _require_oauth_key(_config)
     consumer_key, consumer_secret = await _get_discogs_app_config()
     try:
         if consumer_key:
@@ -863,6 +879,7 @@ async def verify_discogs(
             detail="Service not ready",
         )
 
+    _require_oauth_key(_config)
     consumer_key, consumer_secret = await _get_discogs_app_config()
     try:
         if consumer_key:
@@ -943,7 +960,7 @@ async def verify_discogs(
     discogs_username = identity.get("username", "")
     discogs_user_id = str(identity.get("id", ""))
 
-    _oauth_key = get_oauth_encryption_key(_config.encryption_master_key)
+    _oauth_key = _require_oauth_key(_config)
 
     # Upsert oauth_tokens record (Valkey state was already deleted after successful exchange above)
     async with _pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
@@ -963,8 +980,8 @@ async def verify_discogs(
                 """,
             (
                 user_id,
-                encrypt_oauth_token(access_data["oauth_token"], _oauth_key) if _oauth_key else access_data["oauth_token"],
-                encrypt_oauth_token(access_data["oauth_token_secret"], _oauth_key) if _oauth_key else access_data["oauth_token_secret"],
+                encrypt_oauth_token(access_data["oauth_token"], _oauth_key),
+                encrypt_oauth_token(access_data["oauth_token_secret"], _oauth_key),
                 discogs_username,
                 discogs_user_id,
             ),

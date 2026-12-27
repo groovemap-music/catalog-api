@@ -32,7 +32,7 @@ from api.totp_replay import CLAIM_STEP_SCRIPT, TOTP_STEP_TTL_SECONDS, accept_tot
 from tests.conftest import TEST_JWT_SECRET, TEST_USER_EMAIL, TEST_USER_ID, make_sample_user_row
 
 
-_TEST_MASTER_KEY = base64.urlsafe_b64encode(b"test-master-key-padded-to-32!!").decode("ascii")
+_TEST_MASTER_KEY = base64.urlsafe_b64encode(b"test-master-key-padded-to-32!!!!").decode("ascii")
 _ADMIN_ID = "00000000-0000-0000-0000-000000000099"
 _ADMIN_EMAIL = "admin@test.com"
 # A fixed instant in the middle of a 30 s step, so "now" never straddles a boundary mid-test.
