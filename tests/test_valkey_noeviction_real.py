@@ -704,6 +704,13 @@ class TestSyncLockAgainstRealValkey:
     async def test_rejected_cooldown_keeps_the_started_sync_and_releases_the_lock(
         self, http: httpx.AsyncClient, valkey: Any, filler: ValkeyFiller, pool: AsyncPostgreSQLPool, wire: Any
     ) -> None:
+        # POST /api/sync refuses with 409 before the lock unless a Discogs account is linked.
+        async with pool.connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "INSERT INTO oauth_tokens (user_id, provider, access_token, access_secret, provider_username, provider_user_id)"
+                " VALUES (%s, 'discogs', 'enc-token', 'enc-secret', 'crate-digger', '1')",
+                (TEST_USER_ID,),
+            )
         proxy = FillAfterWrites(valkey, filler, after=1)  # lock SET NX accepted, then full
         wire(proxy)
 
