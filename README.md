@@ -130,7 +130,7 @@ integration lane; `just check` remains network-free.
 `just integration-rarity-neo4j` is a separate opt-in check. It starts a disposable Neo4j
 container to test the rarity zero-master sentinels.
 
-`just integration-valkey` is a separate opt-in check. It starts the production-pinned Valkey
+`just integration-valkey` is a separate check that also runs in the pull-request integration lane. It starts the production-pinned Valkey
 with a tiny `maxmemory` under `noeviction`, plus PostgreSQL, both as throwaway loopback
 containers. It fills Valkey and then exercises every write-rejection path against them: the
 503 mapping, the password-change rollback, the snapshot quota and the sync lock. It also proves,

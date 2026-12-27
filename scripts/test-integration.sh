@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if ! command -v docker >/dev/null 2>&1; then
+    echo "docker is unavailable: the integration lane cannot run" >&2
+    exit 1
+fi
+
 suffix="$$"
 postgres_container="${POSTGRES_INTEGRATION_CONTAINER:-groovemap-catalog-api-postgres-${suffix}}"
 neo4j_container="${NEO4J_INTEGRATION_CONTAINER:-groovemap-catalog-api-neo4j-${suffix}}"
@@ -77,6 +82,13 @@ if [[ "${is_super}" != "f" ]]; then
     exit 1
 fi
 
+status=0
+report=""
+extra=()
+if [[ -n "${CI:-}" ]]; then
+    report="$(mktemp "${TMPDIR:-/tmp}/integration-XXXXXX")"
+    extra=(--junitxml "${report}")
+fi
 POSTGRES_HOST="127.0.0.1:${postgres_port}" \
 POSTGRES_DATABASE=groovemap \
 POSTGRES_USERNAME="${runtime_role}" \
@@ -84,4 +96,9 @@ POSTGRES_PASSWORD="${password}" \
 NEO4J_HOST="bolt://127.0.0.1:${neo4j_port}" \
 NEO4J_USERNAME=neo4j \
 NEO4J_PASSWORD="${password}" \
-    uv run pytest -m integration $(bash scripts/integration-files.sh)
+    uv run pytest -m integration ${extra[@]+"${extra[@]}"} $(bash scripts/integration-files.sh) || status=$?
+if [[ -n "${report}" && "${status}" -eq 0 ]]; then
+    python3 -I -B scripts/require-ran-tests.py "${report}" || status=$?
+fi
+[[ -z "${report}" ]] || rm -f "${report}"
+exit "${status}"
