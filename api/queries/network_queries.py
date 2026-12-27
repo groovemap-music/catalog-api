@@ -20,7 +20,7 @@ async def get_artist_identity(driver: AsyncResilientNeo4jDriver, artist_id: str)
     """Get basic artist info (id, name) for existence check; an artist Discogs removed is found, and marked."""
     cypher = with_removed("""
     MATCH (a:Artist {id: $artist_id})
-    RETURN a.id AS artist_id, a.name AS artist_name, MARKS(a)
+    RETURN a.id AS artist_id, a.name AS artist_name, a.release_count AS release_count, MARKS(a)
     """)
     return await run_single(driver, cypher, artist_id=artist_id)
 

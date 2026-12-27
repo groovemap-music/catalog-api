@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse
 import api.activity as activity
 from api.dependencies import get_optional_user
 from api.limiter import limiter
-from api.queries.search_queries import ALL_TYPES, SearchBusy, SearchTimedOut, execute_search, split_media_filter
+from api.queries.search_queries import ALL_TYPES, MAX_SEARCH_OFFSET, SearchBusy, SearchTimedOut, execute_search, split_media_filter
 
 
 logger = structlog.get_logger(__name__)
@@ -130,7 +130,7 @@ async def search(
     year_min: int | None = Query(default=None, ge=1000, le=9999, description="Minimum release year"),
     year_max: int | None = Query(default=None, ge=1000, le=9999, description="Maximum release year"),
     limit: int = Query(default=20, ge=1, le=100, description="Results per page"),
-    offset: int = Query(default=0, ge=0, description="Pagination offset"),
+    offset: int = Query(default=0, ge=0, le=MAX_SEARCH_OFFSET, description="Pagination offset"),
 ) -> JSONResponse:
     """Search across artists, labels, masters, and releases using PostgreSQL full-text search.
 
@@ -142,7 +142,7 @@ async def search(
         return JSONResponse(content={"error": "Service not ready"}, status_code=503)
 
     # Parse and validate types
-    requested_types = [t.strip().lower() for t in types.split(",") if t.strip()]
+    requested_types = list(dict.fromkeys(t.strip().lower() for t in types.split(",") if t.strip()))
     if not requested_types:
         requested_types = list(ALL_TYPES)
     invalid = [t for t in requested_types if t not in _VALID_TYPES]

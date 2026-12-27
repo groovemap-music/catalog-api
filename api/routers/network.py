@@ -150,6 +150,7 @@ async def artist_centrality(
                 key=cache_key,
                 value=json.dumps(response),
                 ttl=_NETWORK_CACHE_TTL,
+                cost=result["collaboration_releases"],
             )
         except Exception as exc:
             record_cache_write_failure(CACHE_NETWORK_CENTRALITY, exc)
@@ -213,6 +214,8 @@ async def artist_cluster(
                 key=cache_key,
                 value=json.dumps(response),
                 ttl=_NETWORK_CACHE_TTL,
+                # The artist's own release count: the page size the caller picked must not set the weight.
+                cost=identity.get("release_count") or 0,
             )
         except Exception as exc:
             record_cache_write_failure(CACHE_NETWORK_CLUSTER, exc)
