@@ -72,6 +72,8 @@ AUTH_FAMILIES: Final[tuple[str, ...]] = (
     "login_acct_lock:",
     "login_acct_fail:",
     "login_known:",
+    # Distinct accounts per address this hour (observe_address): advisory, a few KB, gone within two hours.
+    "login_addr_accts:",
     "reset:",
     "2fa_challenge:",
     # The last accepted TOTP step (api/totp_replay.py): evicting it would let a used code be replayed.
