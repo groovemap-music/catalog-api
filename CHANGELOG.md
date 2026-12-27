@@ -2,6 +2,34 @@
 
 All notable changes to this project will be documented here by Commitizen.
 
+## v0.22.0 (2026-12-27)
+
+### Release notes
+
+#### Breaking changes
+
+Operators upgrading from v0.21.0 or older need to check two settings before the first start. Everything else needs no action.
+
+- **`JWT_SECRET_KEY` must be at least 32 bytes and not the documentation placeholder, or the service refuses to start.** The message names the setting and never prints the value. Generate one with `python -c 'import secrets; print(secrets.token_hex(32))'`. Changing the secret signs every user and administrator out. The development value in the deployment base compose file is long enough to start; it logs a warning at every start, so replace it for anything but a throwaway stack.
+- **`ENCRYPTION_MASTER_KEY` is now required to link Discogs.** It must be URL-safe base64 of exactly 32 bytes (`python -c 'import base64,os; print(base64.urlsafe_b64encode(os.urandom(32)).decode())'`). Without it the service still starts and warns, but `/api/oauth/authorize/discogs` and `/api/oauth/verify/discogs` answer `503` naming the variable, `catalog-setup --set` refuses, and nothing is stored in clear text. A malformed key stops the start. Values an earlier release stored in clear (users' Discogs tokens and secrets, the app's consumer key and secret) keep working; at the first start with a key set they are encrypted in place, and a log line says how many were rewritten. Keep the key: values encrypted with it cannot be read without it. Rolling back to v0.21.0 after that first start: v0.21.0 reads the encrypted values with the same key, but without a key it returns the stored text as it is, so Discogs calls then send the encrypted text and fail until the key is set again. See `docs/configuration.md`.
+
+#### Other changes
+
+- **422 answers no longer carry the submitted value.** `loc`, `msg` and `type` remain; `input` is gone.
+- **Names with a slash can be asked for.** `/api/credits/person/{name}` (and its `/profile` and `/timeline`) and `/api/collaborators/{artist_id}` accept `/`, sent as `%2F` or as written, so `AC/DC` works. A name that ends in `/profile` or `/timeline` is read as that sub-route: repeat the suffix to ask for such a person. An empty value or one with a `.` or `..` segment is a `404`. A consumer must promote the registry that declares these paths (graph-explorer's `graph-explorer/v1/routes.json`, mcp-server's `mcp-server/v1/routes.json`) before it sends a slash; until then it keeps working for values without one.
+- **Erasing an account removes more of it.** Erasure scrubs the account's address from the admin audit log (the row and its action stay), deletes its consent grants in the same transaction, and deletes its daily question budget in the Valkey step, which keeps the erasure open and retryable if it fails. Failed admin sign-ins now record the account id instead of the address. `catalog-admin-setup --scrub-erased-audit` cleans the rows of accounts erased earlier; run it once after upgrading, and only if accounts were erased on an earlier version.
+- **Anonymous requests can no longer fill the shared store.** `GET /api/nlq/suggestions` accepts only the panes graph-explorer ships (any other `pane` is a `422`), search `q` is capped at 500 characters (a longer one is a `422`), and an over-long `focus` is answered but not cached. Every cache a request can fill now has one declared size (keys and bytes per value), and the declared maxima total about 241 MiB, under half of the default 512 MB `noeviction` store that also holds sessions, revocations and sign-in locks. Several caches are smaller than before (explore and trends 4,000 keys, strata 30 roots, expand 2,000 keys), so expect a lower cache hit rate right after the upgrade, and see `docs/configuration.md` for the table. An import resets every cache's index.
+
+### Fix
+
+- **api**: reset every budgeted cache's index on an import
+- **api**: declare every cache's size once and keep the total under half the store
+- **api**: lower the anonymous cache budgets to 1,000 keys of 32 KB
+- **api**: keep anonymous requests from filling the shared store
+- **security**: never store Discogs tokens in clear, refuse a weak signing secret, drop echoed input from 422s
+- **erasure**: remove the address, consent and question budget with an erased account
+- **api**: accept a slash in credits person and collaborators path values
+
 ## v0.21.0 (2026-12-27)
 
 ### Release notes
