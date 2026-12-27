@@ -1,5 +1,7 @@
 """Tests for the catalog-setup CLI tool (api/setup.py)."""
 
+import base64
+import os
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -128,7 +130,7 @@ class TestShowConfig:
         from api.auth import get_oauth_encryption_key
         from api.setup import show_config
 
-        master_key = base64.urlsafe_b64encode(b"test-master-key-padded-to-32!!").decode("ascii")
+        master_key = base64.urlsafe_b64encode(b"test-master-key-padded-to-32!!!!").decode("ascii")
         monkeypatch.setenv("ENCRYPTION_MASTER_KEY", master_key)
 
         derived_key = get_oauth_encryption_key(master_key)
@@ -185,42 +187,32 @@ class TestShowConfig:
 class TestSetConfig:
     """Tests for set_config."""
 
-    def test_upserts_both_keys(self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
-        from api.setup import set_config
+    def test_refuses_to_store_without_the_key(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from api.setup import CredentialError, set_config
 
         monkeypatch.delenv("ENCRYPTION_MASTER_KEY", raising=False)
+        monkeypatch.delenv("ENCRYPTION_MASTER_KEY_FILE", raising=False)
 
-        mock_cur = MagicMock()
-        mock_cur.__enter__ = MagicMock(return_value=mock_cur)
-        mock_cur.__exit__ = MagicMock(return_value=False)
-
-        mock_conn = MagicMock()
-        mock_conn.__enter__ = MagicMock(return_value=mock_conn)
-        mock_conn.__exit__ = MagicMock(return_value=False)
-        mock_conn.cursor = MagicMock(return_value=mock_cur)
-
-        with patch("psycopg.connect", return_value=mock_conn):
+        with patch("psycopg.connect") as connect, pytest.raises(CredentialError, match="ENCRYPTION_MASTER_KEY"):
             set_config("host=localhost dbname=test", "mykey", "mysecret")
+        connect.assert_not_called()
 
-        # Two execute calls: one for each credential
-        assert mock_cur.execute.call_count == 2
-        calls = mock_cur.execute.call_args_list
-        # Verify the SQL contains INSERT/upsert logic and correct parameters
-        assert "INSERT" in calls[0][0][0] or "insert" in calls[0][0][0]
-        assert calls[0][0][1] == ("discogs_consumer_key", "mykey")
-        assert "INSERT" in calls[1][0][0] or "insert" in calls[1][0][0]
-        assert calls[1][0][1] == ("discogs_consumer_secret", "mysecret")
+    def test_a_malformed_key_is_refused_not_ignored(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from api.setup import CredentialError, set_config
 
-        captured = capsys.readouterr()
-        assert "✅" in captured.out
-        assert "updated successfully" in captured.out
+        monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "too-short")
+
+        with patch("psycopg.connect") as connect, pytest.raises(CredentialError, match="32 bytes") as caught:
+            set_config("host=localhost dbname=test", "mykey", "mysecret")
+        assert "too-short" not in str(caught.value)
+        connect.assert_not_called()
 
     def test_encrypts_values_when_key_set(self, monkeypatch: pytest.MonkeyPatch) -> None:
         import base64
 
         from api.setup import set_config
 
-        master_key = base64.urlsafe_b64encode(b"test-master-key-padded-to-32!!").decode("ascii")
+        master_key = base64.urlsafe_b64encode(b"test-master-key-padded-to-32!!!!").decode("ascii")
         monkeypatch.setenv("ENCRYPTION_MASTER_KEY", master_key)
 
         mock_cur = MagicMock()
@@ -303,6 +295,7 @@ def db_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """Provide DB connection env vars and clear any Discogs credential env vars."""
     for name, value in _DB_ENV.items():
         monkeypatch.setenv(name, value)
+    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", base64.urlsafe_b64encode(b"test-master-key-padded-to-32!!!!").decode("ascii"))
     for name in ("DISCOGS_CONSUMER_KEY", "DISCOGS_CONSUMER_SECRET"):
         monkeypatch.delenv(name, raising=False)
         monkeypatch.delenv(f"{name}_FILE", raising=False)
@@ -453,10 +446,9 @@ class TestSetMode:
         mock_set.assert_not_called()
         assert "-it" in capsys.readouterr().err
 
-    def test_set_writes_through_set_config_without_echoing(self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    def test_set_writes_through_set_config_without_echoing(self, capsys: pytest.CaptureFixture[str]) -> None:
         from api.setup import main
 
-        monkeypatch.delenv("ENCRYPTION_MASTER_KEY", raising=False)
         mock_cur = MagicMock()
         mock_cur.__enter__ = MagicMock(return_value=mock_cur)
         mock_cur.__exit__ = MagicMock(return_value=False)
@@ -473,8 +465,14 @@ class TestSetMode:
             main()
 
         calls = mock_cur.execute.call_args_list
-        assert calls[0][0][1] == ("discogs_consumer_key", "mykey12345")
-        assert calls[1][0][1] == ("discogs_consumer_secret", "mysecret678")
+        from api.auth import decrypt_oauth_token, get_oauth_encryption_key
+
+        oauth_key = get_oauth_encryption_key(os.environ["ENCRYPTION_MASTER_KEY"])
+        assert calls[0][0][1][0] == "discogs_consumer_key"
+        assert calls[1][0][1][0] == "discogs_consumer_secret"
+        assert decrypt_oauth_token(calls[0][0][1][1], oauth_key) == "mykey12345"
+        assert decrypt_oauth_token(calls[1][0][1][1], oauth_key) == "mysecret678"
+        assert calls[0][0][1][1] != "mykey12345"
         captured = capsys.readouterr()
         for secret in ("mykey12345", "mysecret678"):
             assert secret not in captured.out

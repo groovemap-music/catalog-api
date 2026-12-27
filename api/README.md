@@ -107,7 +107,8 @@ DISCOGS_USER_AGENT="GrooveMap-catalog-api/1.0 +https://github.com/groovemap-musi
 
 # HKDF master encryption key (derives OAuth + TOTP keys; generate with:
 # python -c 'import base64, os; print(base64.urlsafe_b64encode(os.urandom(32)).decode())')
-# Required for TOTP 2FA. Without it, OAuth tokens are stored unencrypted and 2FA is disabled.
+# Required to link Discogs and for TOTP 2FA. Without it the service starts with a warning, linking Discogs
+# answers 503 and 2FA is disabled; nothing is stored in clear text.
 ENCRYPTION_MASTER_KEY=your-base64-master-key-here
 
 # Optional — allow public sign-ups via POST /api/auth/register (default false: refused with 403; create the first account with catalog-admin-setup)
@@ -196,7 +197,7 @@ any process through `/proc/*/cmdline` and are saved in shell history (including 
 history when you run `ssh host 'docker exec ...'`). The former `--consumer-key` and
 `--consumer-secret` options are refused with an error, and nothing is written.
 
-The CLI upserts the values into the `app_config` table using the container's existing database connection environment variables, encrypting them first when `ENCRYPTION_MASTER_KEY` is set. No service restart is required.
+The CLI upserts the values into the `app_config` table using the container's existing database connection environment variables, encrypting them first. It refuses to store them when `ENCRYPTION_MASTER_KEY` is not set. No service restart is required.
 
 ### 3. Verify
 

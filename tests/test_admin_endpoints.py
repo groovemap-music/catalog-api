@@ -27,7 +27,7 @@ from api.auth import _hash_password, encrypt_totp_secret, get_totp_encryption_ke
 from api.queries.media_coverage_queries import DEFAULT_LIMIT, MAX_LIMIT
 
 
-TEST_JWT_SECRET = "test-jwt-secret-for-unit-tests"
+TEST_JWT_SECRET = "test-jwt-secret-for-unit-tests-padded"
 TEST_ADMIN_ID = "00000000-0000-0000-0000-000000000099"
 TEST_ADMIN_EMAIL = "admin@test.com"
 
@@ -165,7 +165,7 @@ class TestAdminLogin:
             assert TEST_ADMIN_EMAIL not in str(entry.values())
 
 
-_TEST_MASTER_KEY = base64.urlsafe_b64encode(b"test-master-key-padded-to-32!!").decode("ascii")
+_TEST_MASTER_KEY = base64.urlsafe_b64encode(b"test-master-key-padded-to-32!!!!").decode("ascii")
 
 
 def _make_totp_admin() -> tuple[str, dict[str, Any], dict[str, Any]]:

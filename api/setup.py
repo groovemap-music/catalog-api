@@ -76,12 +76,22 @@ def show_config(conninfo: str) -> None:
     print(f"discogs_consumer_secret: {_mask(secret_val)}")
 
 
+def _require_encryption_key() -> str:
+    """The key the credentials are encrypted with. Without it nothing is stored: the operator sets it and runs this again."""
+    try:
+        key = get_oauth_encryption_key(get_secret("ENCRYPTION_MASTER_KEY"))
+    except ValueError as exc:
+        raise CredentialError(str(exc)) from exc
+    if not key:
+        raise CredentialError("ENCRYPTION_MASTER_KEY (or ENCRYPTION_MASTER_KEY_FILE) is not set; Discogs credentials are only stored encrypted")
+    return key
+
+
 def set_config(conninfo: str, consumer_key: str, consumer_secret: str) -> None:
     """Upsert Discogs credentials into the app_config table."""
-    encryption_key = get_oauth_encryption_key(get_secret("ENCRYPTION_MASTER_KEY"))
-    if encryption_key:
-        consumer_key = encrypt_oauth_token(consumer_key, encryption_key)
-        consumer_secret = encrypt_oauth_token(consumer_secret, encryption_key)
+    encryption_key = _require_encryption_key()
+    consumer_key = encrypt_oauth_token(consumer_key, encryption_key)
+    consumer_secret = encrypt_oauth_token(consumer_secret, encryption_key)
 
     upsert_sql = """
         INSERT INTO app_config (key, value, updated_at)
@@ -203,6 +213,7 @@ def main() -> None:
         return
 
     try:
+        _require_encryption_key()
         consumer_key, consumer_secret = _resolve_credentials()
     except CredentialError as exc:
         print(f"❌ {exc}. Nothing was written.", file=sys.stderr)

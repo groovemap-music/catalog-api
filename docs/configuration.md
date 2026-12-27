@@ -27,7 +27,7 @@ The API fails fast when any required value is missing.
 | `POSTGRES_USERNAME` | PostgreSQL login |
 | `POSTGRES_PASSWORD` | PostgreSQL password |
 | `POSTGRES_DATABASE` | PostgreSQL database |
-| `JWT_SECRET_KEY` | HS256 signing secret; use at least 32 random bytes |
+| `JWT_SECRET_KEY` | HS256 signing secret. At least 32 bytes; the service refuses to start with a shorter one or with the placeholder from this page. Generate one with `python -c 'import secrets; print(secrets.token_hex(32))'` |
 | `NEO4J_HOST` | Neo4j host or full Bolt URI |
 | `NEO4J_USERNAME` | Neo4j login |
 | `NEO4J_PASSWORD` | Neo4j password |
@@ -202,7 +202,26 @@ TLS policy. Deployment-specific certificate and network guidance belongs in `dep
 | `DISCOGS_OAUTH_CALLBACK_URL` | unset | Registered public Discogs callback; unset retains the OOB flow |
 | `APP_BASE_URL` | `http://localhost:8006` | Public browser origin used in email links |
 | `CORS_ORIGINS` | unset | Comma-separated allowed origins; unset allows only the local development origins `http://localhost:3000` and `http://localhost:8003` |
-| `ENCRYPTION_MASTER_KEY` | unset | HKDF input for OAuth and TOTP encryption |
+| `ENCRYPTION_MASTER_KEY` | unset | URL-safe base64 of exactly 32 bytes; HKDF input for OAuth and TOTP encryption. Required to link Discogs, run `catalog-setup --set` or enable two-factor sign-in. A malformed value stops the start |
+
+### Before upgrading: signing secret and encryption key
+
+- `JWT_SECRET_KEY` must be at least 32 bytes, and must not be the placeholder shown in the example below.
+  The service refuses to start otherwise; the message names the setting and never prints the value.
+  Generate one with `python -c 'import secrets; print(secrets.token_hex(32))'` (64 hex characters). Changing it
+  signs every user and administrator out. The development value in the deployment base compose file is long
+  enough to start, and is logged as a warning at every start: replace it for anything but a throwaway stack.
+- `ENCRYPTION_MASTER_KEY` is no longer optional for Discogs. Without it the service still starts and warns
+  once, but linking a Discogs account (`/api/oauth/authorize/discogs`, `/api/oauth/verify/discogs`) answers
+  503 naming the variable, and `catalog-setup --set` refuses; nothing is stored in clear text. Generate a key with
+  `python -c 'import base64,os; print(base64.urlsafe_b64encode(os.urandom(32)).decode())'`. A value that is not
+  URL-safe base64 of 32 bytes stops the start; it never falls back to clear text.
+- Values an earlier release stored in clear (users' Discogs tokens and secrets, the app's consumer key and
+  secret) keep working with or without a key. At the first start with a key set, the service encrypts them in
+  place (idempotent: values already encrypted are left alone, and a log line says how many were rewritten).
+  Without a key they stay readable and an existing link keeps working, but they stay in clear text.
+  Keep the key: values encrypted with it cannot be read without it, and the service then refuses to use them.
+- 422 answers no longer carry the submitted value (`input`); `loc`, `msg` and `type` remain.
 
 `APP_BASE_URL` is a user-facing origin, not an internal API address. Set it to the real HTTPS
 origin in production so password-reset links do not point at localhost.

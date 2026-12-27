@@ -21,7 +21,7 @@ from api.auth import (
 from tests.conftest import TEST_JWT_SECRET, TEST_USER_EMAIL, TEST_USER_ID, make_sample_user_row, make_test_jwt
 
 
-_TEST_MASTER_KEY = base64.urlsafe_b64encode(b"test-master-key-padded-to-32!!").decode("ascii")
+_TEST_MASTER_KEY = base64.urlsafe_b64encode(b"test-master-key-padded-to-32!!!!").decode("ascii")
 
 
 def _make_challenge_token() -> str:
@@ -303,7 +303,7 @@ class TestTwoFactorSetup:
         mock_cur.fetchone = AsyncMock(return_value=make_sample_user_row())
         mock_valkey.get = AsyncMock(return_value=None)
         # Temporarily set encryption master key for 2FA setup
-        test_key = base64.urlsafe_b64encode(b"test-master-key-padded-to-32!!").decode("ascii")
+        test_key = base64.urlsafe_b64encode(b"test-master-key-padded-to-32!!!!").decode("ascii")
         original_config = auth_router._config
         auth_router._config = replace(original_config, encryption_master_key=test_key)
         try:

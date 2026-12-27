@@ -80,16 +80,53 @@ class TestDecryptOauthToken:
         encrypted = encrypt_oauth_token("my-secret", key)
         assert decrypt_oauth_token(encrypted, key) == "my-secret"
 
-    def test_invalid_token_raises(self) -> None:
-        """InvalidToken exception → raises ValueError when a key is provided."""
+    def test_damaged_encrypted_token_raises(self) -> None:
+        """A value shaped like a Fernet token that does not decrypt raises ValueError."""
         import pytest
         from cryptography.fernet import Fernet
 
-        from api.auth import decrypt_oauth_token
+        from api.auth import decrypt_oauth_token, encrypt_oauth_token
 
         key = Fernet.generate_key().decode("ascii")
+        damaged = encrypt_oauth_token("secret-token", key)[:-8] + "AAAAAAAA"
         with pytest.raises(ValueError, match="Failed to decrypt OAuth token"):
-            decrypt_oauth_token("not-encrypted", key)
+            decrypt_oauth_token(damaged, key)
+
+    def test_clear_value_is_returned_with_or_without_a_key(self) -> None:
+        """A value stored before a key was set is told from ciphertext by its shape, and keeps working."""
+        from cryptography.fernet import Fernet
+
+        from api.auth import decrypt_oauth_token, is_encrypted_token
+
+        key = Fernet.generate_key().decode("ascii")
+        assert not is_encrypted_token("AbCdEf0123456789AbCdEf0123456789AbCdEf01")
+        assert decrypt_oauth_token("AbCdEf0123456789AbCdEf0123456789AbCdEf01", key) == "AbCdEf0123456789AbCdEf0123456789AbCdEf01"
+        assert decrypt_oauth_token("AbCdEf0123456789AbCdEf0123456789AbCdEf01", None) == "AbCdEf0123456789AbCdEf0123456789AbCdEf01"
+
+    def test_encrypted_value_without_a_key_raises(self) -> None:
+        """Ciphertext is never handed to a caller as if it were the token."""
+        import pytest
+        from cryptography.fernet import Fernet
+
+        from api.auth import decrypt_oauth_token, encrypt_oauth_token, is_encrypted_token
+
+        encrypted = encrypt_oauth_token("t", Fernet.generate_key().decode("ascii"))
+        assert is_encrypted_token(encrypted)
+        with pytest.raises(ValueError, match="ENCRYPTION_MASTER_KEY"):
+            decrypt_oauth_token(encrypted, None)
+
+    def test_master_key_must_be_32_bytes_of_base64(self) -> None:
+        import base64
+
+        import pytest
+
+        from api.auth import decode_master_key
+
+        assert len(decode_master_key(base64.urlsafe_b64encode(b"k" * 32).decode())) == 32
+        for bad in ("", "not base64!", base64.urlsafe_b64encode(b"k" * 16).decode(), base64.urlsafe_b64encode(b"k" * 33).decode()):
+            with pytest.raises(ValueError, match="32 bytes") as caught:
+                decode_master_key(bad)
+            assert bad not in str(caught.value) or bad == ""
 
     def test_wrong_key_raises(self) -> None:
         """Wrong key → raises ValueError rather than silently returning garbage."""

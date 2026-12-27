@@ -38,7 +38,7 @@ REQUIRED_ENV = {
     "POSTGRES_USERNAME": "test",
     "POSTGRES_PASSWORD": "test",
     "POSTGRES_DATABASE": "test",
-    "JWT_SECRET_KEY": "secret",
+    "JWT_SECRET_KEY": "s" * 32,
     "NEO4J_HOST": "localhost",
     "NEO4J_USERNAME": "neo4j",
     "NEO4J_PASSWORD": "pass",
