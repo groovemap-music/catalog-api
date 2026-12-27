@@ -188,3 +188,13 @@ def test_expired_index_entries_free_the_budget(test_client: TestClient, valkey: 
         test_client.get(URL)
     assert len(valkey.data) == 1
     assert len(valkey.index[explore._EXPAND_INDEX_KEY]) == 1
+
+
+def test_a_page_over_the_per_value_cap_is_served_not_stored(test_client: TestClient, valkey: FakeValkey) -> None:
+    """The expand cache bounds bytes as well as keys (gm-catalog-api-53q1)."""
+    big = [{"id": f"r{n}", "title": "T" * 200} for n in range(60)]
+    _query, _count, a, b = _dispatch(big, 5000)
+    with a, b, patch.object(explore, "_EXPAND_CACHE_MAX_VALUE_BYTES", 1_000):
+        response = test_client.get(URL)
+    assert response.status_code == 200
+    assert not [k for k in valkey.data if "index" not in k]
