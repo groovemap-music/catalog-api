@@ -77,6 +77,14 @@ collection stats, taste fingerprint, blindspots, and gap analysis."""
 
 _REFUSAL_KEYWORDS = ("i can only help", "i can only answer", "i can't help", "i cannot help", "not able to help", "outside my scope")
 
+# Named outcomes for a reply the model did not finish normally (Messages API stop_reason).
+OUTCOME_ANSWERED = "answered"
+OUTCOME_REFUSED = "refused"
+OUTCOME_TRUNCATED = "truncated"
+
+_REFUSED_MESSAGE = "The assistant declined to answer this question. Try rephrasing it or asking about a specific artist, label, or release."
+_TRUNCATED_NOTICE = "The answer was cut short because it reached the length limit. Try a narrower question."
+
 _OFF_TOPIC_REDIRECT = "I can only answer questions about the GrooveMap music database. Try asking about an artist, label, or genre!"
 
 
@@ -100,6 +108,7 @@ class NLQResult:
     entities: list[dict[str, Any]] = field(default_factory=list)
     tools_used: list[str] = field(default_factory=list)
     actions: list[Action] = field(default_factory=list)
+    outcome: str = OUTCOME_ANSWERED
 
 
 # ── Engine ───────────────────────────────────────────────────────────────
@@ -169,6 +178,29 @@ class NLQEngine:
                 tools=tools,
                 max_tokens=NLQ_MAX_OUTPUT_TOKENS,
             )
+
+            if response.stop_reason == "refusal":
+                logger.warning("⚠️ NLQ model refused the query", stop_reason="refusal", tools_used=len(tools_used))
+                return NLQResult(
+                    summary=_REFUSED_MESSAGE,
+                    entities=_deduplicate_entities(entities),
+                    tools_used=tools_used,
+                    actions=actions,
+                    outcome=OUTCOME_REFUSED,
+                )
+
+            if response.stop_reason == "max_tokens":
+                # A reply cut at the limit may hold a half-written tool call, so no tool runs.
+                logger.warning("⚠️ NLQ reply truncated at max_tokens", stop_reason="max_tokens", tools_used=len(tools_used))
+                partial = _extract_text(response).strip()
+                summary = f"{partial}\n\n{_TRUNCATED_NOTICE}" if partial else _TRUNCATED_NOTICE
+                return NLQResult(
+                    summary=summary,
+                    entities=_deduplicate_entities(entities),
+                    tools_used=tools_used,
+                    actions=actions,
+                    outcome=OUTCOME_TRUNCATED,
+                )
 
             if response.stop_reason == "end_turn":
                 summary = _extract_text(response)

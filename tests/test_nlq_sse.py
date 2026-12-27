@@ -290,6 +290,6 @@ async def test_streamed_result_matches_non_streaming_body_keys() -> None:
     kinds = [e.get("event") for e in events]
     streamed_keys = set(json.loads(events[kinds.index("result")]["data"]))
 
-    non_streaming_keys = {"query", "summary", "entities", "tools_used", "actions", "cached"}
+    non_streaming_keys = {"query", "summary", "outcome", "entities", "tools_used", "actions", "cached"}
 
     assert streamed_keys == non_streaming_keys
