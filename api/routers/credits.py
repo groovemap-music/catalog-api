@@ -27,6 +27,7 @@ from api.models import (
     SharedCreditsResponse,
     TimelineEntry,
 )
+from api.path_identifiers import is_refused_identifier, unknown_route
 from api.queries.credits_queries import (
     MAX_CONNECTION_DEPTH,
     autocomplete_person,
@@ -40,7 +41,6 @@ from api.queries.credits_queries import (
     get_role_leaderboard,
     get_shared_credits,
 )
-from api.path_identifiers import is_refused_identifier, unknown_route
 from api.telemetry import CACHE_CREDITS_LEADERBOARD, CACHE_CREDITS_PERSON, cache_get, record_cache_write_failure
 from api.valkey_keys import valkey_key
 
