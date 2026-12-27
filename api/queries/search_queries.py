@@ -58,13 +58,27 @@ _SEARCH_CACHE_TTL = 3600
 MAX_SEARCH_OFFSET = 1000
 
 
-def _page_cost(total: int, limit: int, offset: int) -> int:
+# The page sizes our clients send: graph-explorer's search page (search.js PAGE_SIZE), the MCP server's default, and
+# the fit pane's candidate probe (fit.js CANDIDATE_LIMIT). Any other size is answered, never stored.
+_CACHED_PAGE_SIZES = frozenset({8, 20})
+# Of those, only the first pages are stored: a reader rarely goes further, and a walk over offsets is the abuse.
+_CACHED_PAGES = 3
+
+
+def _search_page_is_cacheable(limit: int, offset: int) -> bool:
+    """Whether a page may be stored: a client page size, on a page boundary, among the first few pages."""
+    return limit in _CACHED_PAGE_SIZES and offset % limit == 0 and offset // limit < _CACHED_PAGES
+
+
+def _page_cost(total: int, limit: int, offset: int, *, filtered: bool = False) -> int:
     """What a cached search page weighs in the key budget: the hits behind the query, less for each page deeper.
 
-    The first page weighs the full ``total``; page ``n`` (0-based) weighs ``total // (n + 1)``, so deep pages of one
-    query cannot outbid the first pages of other queries.
+    The first page weighs the full ``total``; page ``n`` (0-based) weighs ``total // (n + 1)``. A filtered page
+    weighs a quarter of that, because the filters multiply the keys of one query text and any unfiltered page of
+    similar size should displace them first.
     """
-    return total // (offset // limit + 1)
+    cost = total // (offset // limit + 1)
+    return cost // 4 if filtered else cost
 
 
 # Maps entity type → (table, name_field, has_year, has_genres, has_media, has_country)
@@ -283,14 +297,14 @@ def cache_key(
     """Stable Valkey cache key for the given search parameters."""
     params = {
         "q": q.lower().strip(),
-        "types": sorted(types),
-        "genres": sorted(genres),
+        "types": sorted(set(types)),
+        "genres": sorted(set(genres)),
         "year_min": year_min,
         "year_max": year_max,
         "limit": limit,
         "offset": offset,
-        "media": sorted(media) if media else [],
-        "countries": sorted(countries) if countries else [],
+        "media": sorted(set(media)) if media else [],
+        "countries": sorted(set(countries)) if countries else [],
     }
     digest = hashlib.md5(json.dumps(params, sort_keys=True).encode(), usedforsecurity=False).hexdigest()
     return valkey_key(f"search:{digest}")
@@ -1018,26 +1032,29 @@ async def execute_search(
         "pagination": {
             "limit": limit,
             "offset": offset,
-            "has_more": offset + len(results_rows) < total,
+            # False when the next page would pass MAX_SEARCH_OFFSET, which the route refuses with 422.
+            "has_more": offset + len(results_rows) < total and offset + limit <= MAX_SEARCH_OFFSET,
         },
     }
 
     # Best-effort cache write — a Valkey outage must not fail an otherwise
     # successful, fully PostgreSQL-backed search response.
-    if valkey is not None:
+    if valkey is not None and results_rows and _search_page_is_cacheable(limit, offset):
+        filtered = bool(genres or year_min or year_max or media_families or media_mediums or countries)
         try:
             # Every part of the key is the caller's, so the cache lives under the shared key budget. An answer with no
             # hit costs little to recompute and is not stored; the rest compete by how many hits they matched. The
             # total is the same for every page of one query, so it alone would let one popular query walked over many
-            # offsets hold every slot: a page with no rows is not stored, and a deeper page weighs less than the first,
-            # so first pages (what most callers read) displace it.
+            # offsets hold every slot: only a client page size on a page boundary among the
+            # first pages, with at least one row, is stored (_search_page_is_cacheable), and a deeper or filtered page
+            # weighs less, so first pages displace it.
             await store_within_budget(
                 valkey,
                 cache=CACHE_SEARCH,
                 key=key,
                 value=json.dumps(response),
                 ttl=_SEARCH_CACHE_TTL,
-                cost=_page_cost(total, limit, offset) if results_rows else 0,
+                cost=_page_cost(total, limit, offset, filtered=filtered),
                 min_cost=1,
             )
         except Exception as exc:

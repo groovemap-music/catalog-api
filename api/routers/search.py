@@ -142,7 +142,7 @@ async def search(
         return JSONResponse(content={"error": "Service not ready"}, status_code=503)
 
     # Parse and validate types
-    requested_types = [t.strip().lower() for t in types.split(",") if t.strip()]
+    requested_types = list(dict.fromkeys(t.strip().lower() for t in types.split(",") if t.strip()))
     if not requested_types:
         requested_types = list(ALL_TYPES)
     invalid = [t for t in requested_types if t not in _VALID_TYPES]

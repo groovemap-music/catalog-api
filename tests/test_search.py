@@ -1217,6 +1217,13 @@ class TestSearchQueryAsyncFunctions:
         with (
             patch("api.queries.search_queries.execute_sql", new_callable=AsyncMock),
             patch("api.queries.search_queries.store_within_budget", failing_write),
+            patch(
+                "api.queries.search_queries._run_results",
+                new=AsyncMock(
+                    return_value=[{"type": "artist", "id": "1", "name": "Blue", "rank": 0.9, "highlight": "Blue", "year": None, "genres": None}]
+                ),
+            ),
+            patch("api.queries.search_queries.native_ids_for_pairs", new=AsyncMock(return_value={})),
         ):
             result = await execute_search(mock_pool, mock_valkey, "blue", ["artist"], [], None, None, 20, 0)
 
