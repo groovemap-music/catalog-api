@@ -2,6 +2,38 @@
 
 All notable changes to this project will be documented here by Commitizen.
 
+## v0.21.0 (2026-12-27)
+
+### Release notes
+
+#### Breaking changes
+
+Nothing breaks on upgrade, but sign-in behind a reverse proxy and a rollback both need care. Each item says what an operator must do.
+
+- **Sign-in lockout depends on real client addresses.** Failed sign-ins are now counted per account and address (3 free wrong passwords, then locks that double from 30 seconds to 15 minutes), and also account-wide for addresses the account has not signed in from (10 free, same doubling). While the account-wide lock holds, only an address the account has signed in from within 90 days gets through, so a sign-in from a new address can wait up to 15 minutes. The API's direct peers are graph-explorer and operations-console, so leave its `FORWARDED_ALLOW_IPS` on the network they connect from (default `172.20.0.0/16`; change it only if that subnet differs). Name the reverse proxy in graph-explorer's and operations-console's own `FORWARDED_ALLOW_IPS` (graph-explorer's is `EXPLORE_FORWARDED_ALLOW_IPS` in the deployment compose file; the console has no compose variable yet). Add a proxy to the API's list only if it talks to catalog-api directly: setting the API's list to the proxy alone replaces the default, so the API stops trusting graph-explorer and every visitor shares one address, which locks everyone out together. `catalog-admin-setup --unlock EMAIL` clears every lock of an account.
+- **Rolling back to v0.20.0 needs the revocation markers cleared first.** The `password_changed:{user}` marker in Valkey now holds decimal seconds (for example `1766800000.123456`). v0.20.0 reads it with `int()`, which raises `ValueError`, and v0.20.0 does not catch it, so requests that carry a token for that account fail until the marker expires. A marker lives for the longest token lifetime (`JWT_EXPIRE_MINUTES`, default 30, but never under 1 hour). Before rolling back, wait that long (at least 1 hour) after the last password change, reset or erasure, or delete the `groovemap:password_changed:*` keys (the prefix is `groovemap:` unless `VALKEY_KEY_PREFIX` sets another, for example `valkey-cli --scan --pattern 'groovemap:password_changed:*'`). Deleting them also lets older tokens of those accounts stand, so sign those accounts out another way if that matters.
+- **`catalog-admin-setup` has new options and needs the API's Valkey.** `--reset-password EMAIL` sets a password and never changes roles; only `--email` grants operator rights. `--demote EMAIL` removes operator rights and keeps the account. `--unlock EMAIL` clears the account's sign-in locks. Password commands need the API's `VALKEY_*` settings and refuse an invalid `JWT_EXPIRE_MINUTES` without changing anything. An unset one is reported with the default it stands for. If Valkey cannot take the marker, nothing is changed.
+
+#### Other changes
+
+- **Credential changes end sessions and app tokens.** A password change or reset, erasure or deactivation ends every session of the account. A password write or erasure also ends its app tokens, and a deactivated account's app tokens stop authenticating. An app token cannot be minted from a session that a change like these has ended.
+- **`POST /api/nlq/query` accepts an `nlq:query` app token.** The question counts against the token owner's daily allowance and the global budget, as the owner's own sign-in does. Without `collection:read` too, the answer does not read the owner's collection. A revoked, unknown or unscoped token answers `401`.
+- **Refused and truncated model replies are named.** The NLQ answer carries the outcome `refused` or `truncated` with a reason instead of an empty answer, and it is never cached.
+- **Records Discogs removed are left out of graph reads.** Search, name lookups, exploration, paths, recommendations and counts skip them, which needs discogs-graph-enricher v0.11.0 to mark them. Lookups by id and the caller's own collection still show them, marked `removed_from_discogs`. Known limit: discogs-graph-enricher v0.11.0 can also mark a record whose new copy was dead-lettered, so replay that service's dead-letter queues after each load; a fix is on its way. See `docs/removed-records.md`.
+
+### Feat
+
+- **nlq**: accept an nlq:query app token on /api/nlq/query, counted against its owner's daily cap
+
+### Fix
+
+- **auth**: order every credential change against the sessions and app tokens it ends
+- **auth**: stop a stranger from locking an account out, and hash passwords off the event loop
+- **auth**: reset a password without granting operator rights, and end every session when an account changes
+- **nlq**: keep nlq:query from unlocking the owner's collection tools
+- **nlq**: name refused and truncated model replies instead of returning an empty answer
+- **graph**: leave records Discogs removed out of graph reads
+
 ## v0.20.0 (2026-12-26)
 
 ### Release notes
