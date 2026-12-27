@@ -577,14 +577,19 @@ async def _erase_postgres(user_id: str, subject_id: UUID, requested_at: datetime
         )
         record = await cur.fetchone()
 
-        for statement in _USER_OWNED_DELETES:
-            await execute_sql(cur, statement, (user_id,))
-
+        # The soft-erase goes before the user-owned deletes: it locks the users row, and an app-token mint
+        # locks that row too (api.app_tokens.MINT_TOKEN_SQL). A mint that got there first has committed before
+        # this UPDATE proceeds, so the DELETE below sees and removes its token; one that comes after finds the
+        # account inactive and creates nothing. Deleting first let a mint insert behind the DELETE and leave a
+        # token row of the erased account behind (gm-catalog-api-fps4).
         await execute_sql(
             cur,
             _SOFT_ERASE_USER,
             (f"erased+{user_id}@{_ERASED_EMAIL_DOMAIN}", unusable_hash, user_id),
         )
+
+        for statement in _USER_OWNED_DELETES:
+            await execute_sql(cur, statement, (user_id,))
 
     erasure_id = str(record["id"]) if record else ""
     logger.info(
@@ -690,7 +695,7 @@ async def _end_every_session(user_id: str) -> None:
     It used to blacklist the caller's own token only, on the belief that every other site re-reads
     the account. They did not: another session of the erased account kept answering 200 and wrote
     new events, consent and app tokens (gm-catalog-api-l620). Every access token is now refused once the
-    account is inactive (``api.dependencies._require_active_account``), which this transaction has
+    account is inactive (``api.dependencies._require_current_session``), which this transaction has
     already committed; the marker is the same revocation a password change writes, so the account's
     admin tokens and any 2FA challenge in flight are refused by Valkey alone too.
 

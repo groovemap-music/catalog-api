@@ -19,7 +19,7 @@ from pydantic import AwareDatetime
 from api import login_throttle
 from api.admin_auth import create_admin_token
 from api.audit_log import record_audit_entry
-from api.auth import _DUMMY_HASH, credential_timestamp, rehash_if_outdated, verify_password
+from api.auth import _DUMMY_HASH, credential_timestamp, credential_version, rehash_if_outdated, verify_password
 from api.catalog_contract import (
     DATA_TYPES,
     MUSICBRAINZ_DATA_TYPES,
@@ -116,7 +116,7 @@ async def admin_login(request: Request, body: AdminLoginRequest) -> JSONResponse
 
     async with _pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
         await cur.execute(
-            "SELECT id, email, hashed_password, is_active, is_admin, totp_enabled FROM users WHERE email = %s",
+            "SELECT id, email, hashed_password, is_active, is_admin, totp_enabled, password_changed_at FROM users WHERE email = %s",
             (body.email,),
         )
         admin = await cur.fetchone()
@@ -167,7 +167,13 @@ async def admin_login(request: Request, body: AdminLoginRequest) -> JSONResponse
             check.raise_for_failure()
         await reset_totp_failures(_pool, admin_id)
 
-    access_token, expires_in = create_admin_token(str(admin["id"]), admin["email"], _config.jwt_secret_key, issued_at=credential_issued_at)
+    access_token, expires_in = create_admin_token(
+        str(admin["id"]),
+        admin["email"],
+        _config.jwt_secret_key,
+        issued_at=credential_issued_at,
+        credential=credential_version(admin.get("password_changed_at")),
+    )
     # Signed in: password, operator rights and second factor all proven.
     await login_throttle.remember_address(_valkey, str(admin["id"]), address, credential_issued_at)
     logger.info("✅ Admin logged in", user_id=str(admin["id"]))

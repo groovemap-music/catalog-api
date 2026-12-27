@@ -21,6 +21,10 @@ ever ``--email``: ``--reset-password`` never touches ``is_admin`` (gm-catalog-ap
 
 ``--unlock`` clears every failed-sign-in lock and counter of an account (``api.login_throttle``) in the
 API's Valkey, account-wide and per address. It needs only the VALKEY_* settings and works for any email.
+
+The sessions end through ``password_changed_at``: the API compares it with every token on every request,
+so they end however long the marker lives. The marker's lifetime follows JWT_EXPIRE_MINUTES; an invalid
+value is refused, and an unset one is reported with the default it stands for (gm-catalog-api-fps4).
 """
 
 from __future__ import annotations
@@ -38,7 +42,7 @@ from common.config import get_secret, get_valkey_url, parse_postgres_host_port
 from valkey.exceptions import ValkeyError
 
 from api import login_throttle
-from api.admin_auth import longest_token_lifetime_seconds
+from api.admin_auth import ADMIN_TOKEN_EXPIRE_MINUTES, longest_token_lifetime_seconds
 from api.auth import (
     REVOKE_APP_TOKENS_SQL,
     SET_PASSWORD_SQL,
@@ -47,6 +51,7 @@ from api.auth import (
     password_changed_key,
     password_changed_marker_value,
 )
+from api.config import DEFAULT_JWT_EXPIRE_MINUTES
 from api.password_policy import check_new_password
 
 
@@ -66,18 +71,37 @@ def _build_conninfo() -> str:
 
 
 def _jwt_expire_minutes() -> int:
+    """The user-token lifetime the session marker must outlive: JWT_EXPIRE_MINUTES, never a silent guess.
+
+    A value that is not a positive whole number is refused before anything changes, rather than replaced by
+    a number this tool made up. Unset, it is the API's own default, said out loud: an API run with a longer
+    setting would outlive the marker. Sessions end through ``password_changed_at`` either way, but the
+    operator sees which lifetime the marker got.
+    """
+    raw = getenv("JWT_EXPIRE_MINUTES")
+    if raw is None or not raw.strip():
+        print(
+            f"⚠️ JWT_EXPIRE_MINUTES is not set: the session-revocation marker lasts as long as the API's default "
+            f"({DEFAULT_JWT_EXPIRE_MINUTES} minutes for users, {ADMIN_TOKEN_EXPIRE_MINUTES} for operators). Sessions end through "
+            "password_changed_at either way; set it to the API's value to match the marker too."
+        )
+        return DEFAULT_JWT_EXPIRE_MINUTES
     try:
-        return int(getenv("JWT_EXPIRE_MINUTES", "30"))
+        minutes = int(raw)
     except ValueError:
-        return 30
+        minutes = 0
+    if minutes < 1:
+        raise AdminSetupError(f"JWT_EXPIRE_MINUTES={raw.strip()!r} is not a number of minutes; set it to the API's value. Nothing was changed")
+    return minutes
 
 
 @dataclass
 class SessionRevoker:
     """Stamps ``password_changed:{user}`` the way the API's password change does.
 
-    Every JWT issued at or before the stamp is refused (``api.auth.token_revocation_reason``). The TTL
-    outlives the longest token the API issues, so no session survives by outlasting the marker.
+    Every JWT issued at or before the stamp is refused (``api.auth.token_revocation_reason``) before the
+    request reaches PostgreSQL, where ``password_changed_at`` refuses it anyway. The TTL outlives the longest
+    token the API issues when JWT_EXPIRE_MINUTES is the API's value (see ``_jwt_expire_minutes``).
     """
 
     client: Any

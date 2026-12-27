@@ -63,7 +63,7 @@ class TestMintAppToken:
     def test_returns_plaintext_token_and_201(self, test_client: TestClient, mock_pool: Any, monkeypatch: pytest.MonkeyPatch) -> None:
         _patch_module_pool(mock_pool)
 
-        async def _mint(user_id: str, name: str, scopes: list[str]) -> tuple[UUID, str]:  # noqa: ARG001
+        async def _mint(user_id: str, name: str, scopes: list[str], *, session: Any) -> tuple[UUID, str]:  # noqa: ARG001
             return _NEW_TOKEN_ID, "dscg_PLAINTEXT_SECRET"
 
         async def _list(user_id: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:  # noqa: ARG001

@@ -1939,6 +1939,7 @@ class TestChallengeSurvivesPasswordChange:
         assert response.status_code == 200
         minted = decode_token(response.json()["access_token"], TEST_JWT_SECRET)
         assert minted["iat"] == issued_at
+        assert "pwc" not in minted, "a challenge naming no credential mints a token naming none (the iat rule applies)"
 
     def test_login_token_iat_precedes_password_read(
         self,
@@ -1982,3 +1983,28 @@ class TestChallengeSurvivesPasswordChange:
         minted = decode_token(response.json()["access_token"], TEST_JWT_SECRET)
         assert len(read_at) == 1
         assert minted["iat"] <= read_at[0]
+
+    @pytest.mark.parametrize("totp_enabled", [False, True], ids=["access-token", "2fa-challenge"])
+    def test_sign_in_names_the_password_changed_at_it_read(self, test_client: TestClient, mock_cur: AsyncMock, totp_enabled: bool) -> None:
+        """The token carries the row's ``password_changed_at`` (database clock), which every request compares (gm-catalog-api-fps4)."""
+        from api.auth import CREDENTIAL_CLAIM, _hash_password, credential_version, decode_token
+
+        changed = datetime(2026, 12, 1, 9, 30, 0, 123_456, tzinfo=UTC)
+        mock_cur.fetchone = AsyncMock(
+            return_value={
+                "id": TEST_USER_ID,
+                "email": TEST_USER_EMAIL,
+                "hashed_password": _hash_password("testpassword"),
+                "is_active": True,
+                "totp_enabled": totp_enabled,
+                "password_changed_at": changed,
+            }
+        )
+
+        response = test_client.post("/api/auth/login", json={"email": TEST_USER_EMAIL, "password": "testpassword"})
+
+        assert response.status_code == 200, response.text
+        token = response.json()["challenge_token" if totp_enabled else "access_token"]
+        assert decode_token(token, TEST_JWT_SECRET)[CREDENTIAL_CLAIM] == credential_version(changed) == 1_796_117_400_123_456
+        sql = str(mock_cur.execute.await_args_list[0].args[0])
+        assert "password_changed_at" in sql, "read in the sign-in's own SELECT, not a second query"

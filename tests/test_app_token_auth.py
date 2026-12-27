@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID
@@ -22,6 +23,7 @@ from api.app_tokens import (
     require_app_token,
     revoke_token,
 )
+from api.auth import CREDENTIAL_CLAIM
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -329,6 +331,9 @@ class TestRequireAppTokenSuccess:
 # ──────────────────────────────────────────────────────────────────────────────
 
 
+_SESSION = {"sub": "22222222-2222-2222-2222-222222222222", "iat": 1_800_000_000.5, CREDENTIAL_CLAIM: 1_799_000_000_123_456}
+
+
 class TestMintToken:
     @pytest.mark.asyncio
     async def test_returns_id_and_plaintext(self) -> None:
@@ -339,6 +344,7 @@ class TestMintToken:
             user_id="22222222-2222-2222-2222-222222222222",
             name="GRUVAX kiosk",
             scopes=["collection:read"],
+            session=_SESSION,
         )
         assert token_id == new_id
         assert plaintext.startswith(TOKEN_PREFIX)
@@ -353,6 +359,7 @@ class TestMintToken:
             user_id="22222222-2222-2222-2222-222222222222",
             name="kiosk",
             scopes=["collection:read"],
+            session=_SESSION,
         )
         # Verify the parameters passed to execute
         call_args = pool._cur.execute.await_args
@@ -361,10 +368,35 @@ class TestMintToken:
         assert hash_token(plaintext) in bind_params
 
     @pytest.mark.asyncio
+    async def test_inserts_only_under_a_lock_on_an_active_account_whose_password_the_session_still_holds(self) -> None:
+        """One statement (no extra round trip): the users row is locked and re-checked before the insert (gm-catalog-api-fps4)."""
+        pool = _make_pool_with_row({"id": UUID("33333333-3333-3333-3333-333333333333")})
+        configure(pool)
+
+        await mint_token(user_id=_SESSION["sub"], name="kiosk", scopes=["collection:read"], session=_SESSION)
+
+        assert pool._cur.execute.await_count == 1
+        sql, params = pool._cur.execute.await_args[0]
+        assert sql is app_tokens.MINT_TOKEN_SQL
+        assert "FOR SHARE" in sql
+        assert "is_active" in sql
+        assert "password_changed_at <= %s" in sql
+        # The session's own credential, to the microsecond, is what the row's password_changed_at must not pass.
+        assert params[:2] == (_SESSION["sub"], datetime(2027, 1, 3, 18, 13, 20, 123456, tzinfo=UTC))
+
+    @pytest.mark.asyncio
+    async def test_a_session_the_account_no_longer_honours_creates_nothing(self) -> None:
+        pool = _make_pool_with_row(None)
+        configure(pool)
+
+        with pytest.raises(app_tokens.SessionEndedError):
+            await mint_token(user_id=_SESSION["sub"], name="kiosk", scopes=["collection:read"], session=_SESSION)
+
+    @pytest.mark.asyncio
     async def test_raises_when_pool_not_configured(self) -> None:
         app_tokens._pool = None
         with pytest.raises(RuntimeError, match="configure"):
-            await mint_token("u", "n", ["s"])
+            await mint_token("u", "n", ["s"], session=_SESSION)
 
 
 class TestListUserTokens:

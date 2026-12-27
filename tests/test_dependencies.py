@@ -1,5 +1,6 @@
 """Tests for FastAPI dependency functions."""
 
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -834,3 +835,113 @@ class TestAnAccountThatIsNoLongerActiveHoldsNoSession:
 
         assert cur.execute.await_count == 1
         assert "is_admin" in cur.execute.await_args.args[0]
+
+
+class TestASessionEndsWhenThePasswordChangesFromTheRowItAlreadyReads:
+    """``password_changed_at`` ends every earlier access and admin session, in the read each request already makes (gm-catalog-api-fps4).
+
+    Ending sessions used to rest on the Valkey marker alone, whose lifetime the operator CLI took from its own
+    environment: run elsewhere, the marker could expire before the sessions it had to end. A token now names the
+    ``password_changed_at`` its sign-in read (``CREDENTIAL_CLAIM``), a value of the database's clock, so the
+    comparison never involves the API's clock. The same proofs against real PostgreSQL and Valkey, with the
+    interleavings forced, are in ``tests/test_credential_change_ordering_real.py``.
+    """
+
+    ACCOUNT = TestAnAccountThatIsNoLongerActiveHoldsNoSession.ACCOUNT
+    _pool = staticmethod(TestAnAccountThatIsNoLongerActiveHoldsNoSession._pool)
+    _token = TestAnAccountThatIsNoLongerActiveHoldsNoSession._token
+    CHANGED = datetime(2026, 12, 26, 10, 0, 0, 250_000, tzinfo=UTC)
+
+    @staticmethod
+    def _version(moment: object) -> int:
+        from api.auth import credential_version
+
+        return credential_version(moment)
+
+    async def _outcome(self, row: dict[str, object], **claims: object) -> int:
+        from fastapi import HTTPException
+
+        pool, cur = self._pool(row)
+        configure(TEST_SECRET, pool=pool)
+        try:
+            await require_user(_make_credentials(self._token(**claims)))
+        except HTTPException as exc:
+            assert exc.detail == "Token invalidated by password change (revoked)"
+            return exc.status_code
+        else:
+            return 200
+        finally:
+            assert cur.execute.await_count == 1, "the one read the request already made, no second round trip"
+            assert "password_changed_at" in cur.execute.await_args.args[0]
+
+    @pytest.mark.asyncio
+    async def test_a_session_signed_in_before_the_change_is_refused_and_one_signed_in_after_stands(self) -> None:
+        from datetime import timedelta
+
+        from api.auth import CREDENTIAL_CLAIM
+
+        row = {"is_active": True, "password_changed_at": self.CHANGED}
+        before = self._version(self.CHANGED - timedelta(microseconds=1))
+
+        assert await self._outcome(row, **{CREDENTIAL_CLAIM: before}) == 401
+        assert await self._outcome(row, **{CREDENTIAL_CLAIM: 0}) == 401, "signed in before any change at all"
+        # Signed in at once after the change: it read the new value, so it stands, whatever the second.
+        assert await self._outcome(row, **{CREDENTIAL_CLAIM: self._version(self.CHANGED)}) == 200
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "api_clock_offset", [-3600.0, -1.0, 0.0, 1.0, 3600.0], ids=["api-1h-behind", "api-1s-behind", "same", "api-1s-ahead", "api-1h-ahead"]
+    )
+    async def test_the_api_clock_plays_no_part(self, api_clock_offset: float) -> None:
+        """``iat`` comes from the API's clock; it is ignored whenever the token names its credential."""
+        from api.auth import CREDENTIAL_CLAIM
+
+        row = {"is_active": True, "password_changed_at": self.CHANGED}
+        iat = self.CHANGED.timestamp() + api_clock_offset
+
+        assert await self._outcome(row, iat=iat, **{CREDENTIAL_CLAIM: self._version(self.CHANGED) - 1}) == 401
+        assert await self._outcome(row, iat=iat, **{CREDENTIAL_CLAIM: self._version(self.CHANGED)}) == 200
+
+    @pytest.mark.asyncio
+    async def test_a_whole_second_value_from_an_older_row_compares_exactly(self) -> None:
+        from api.auth import CREDENTIAL_CLAIM
+
+        whole = datetime(2026, 3, 1, 12, 0, 0, tzinfo=UTC)
+        row = {"is_active": True, "password_changed_at": whole}
+
+        assert await self._outcome(row, **{CREDENTIAL_CLAIM: self._version(whole)}) == 200
+        assert await self._outcome(row, **{CREDENTIAL_CLAIM: self._version(whole) - 1}) == 401
+
+    @pytest.mark.asyncio
+    async def test_a_token_from_before_the_claim_keeps_the_iat_rule(self) -> None:
+        """Issued by the previous release: ``iat <= password_changed_at`` revokes, whole-second ``iat`` included."""
+        row = {"is_active": True, "password_changed_at": self.CHANGED}
+        changed = self.CHANGED.timestamp()
+
+        assert await self._outcome(row, iat=changed) == 401, "at the very instant: revoked"
+        assert await self._outcome(row, iat=int(changed)) == 401, "a whole-second iat in the same second is the older one"
+        assert await self._outcome(row) == 401, "no iat counts as the oldest token"
+        assert await self._outcome(row, iat=changed + 0.000_001) == 200
+
+    @pytest.mark.asyncio
+    async def test_an_account_whose_password_never_changed_refuses_nothing(self) -> None:
+        assert await self._outcome({"is_active": True, "password_changed_at": None}) == 200
+        assert await self._outcome({"is_active": True}) == 200
+
+    @pytest.mark.asyncio
+    async def test_admin_tokens_are_refused_from_the_same_row(self) -> None:
+        from fastapi import HTTPException
+
+        from api.auth import CREDENTIAL_CLAIM
+
+        pool, cur = self._pool({"is_admin": True, "password_changed_at": self.CHANGED})
+        configure(TEST_SECRET, pool=pool)
+
+        with pytest.raises(HTTPException) as stale:
+            await require_admin(_make_credentials(self._token(type="admin", **{CREDENTIAL_CLAIM: self._version(self.CHANGED) - 1})))
+        await require_admin(_make_credentials(self._token(type="admin", **{CREDENTIAL_CLAIM: self._version(self.CHANGED)})))
+
+        assert stale.value.status_code == 401
+        assert stale.value.detail == "Token invalidated by password change (revoked)"
+        assert cur.execute.await_count == 2, "one read per request"
+        assert "password_changed_at" in cur.execute.await_args.args[0]

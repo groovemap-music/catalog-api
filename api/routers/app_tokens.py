@@ -16,6 +16,9 @@ from fastapi import APIRouter, Depends, HTTPException, Response, status
 from fastapi.responses import JSONResponse
 
 from api.app_tokens import (
+    SessionEndedError,
+)
+from api.app_tokens import (
     list_user_tokens as _list_user_tokens,
 )
 from api.app_tokens import (
@@ -82,7 +85,16 @@ async def mint_app_token(
     if not name:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="name must be non-empty")
 
-    token_id, plaintext = await _mint_token(user_id=user_id, name=name, scopes=list(body.scopes))
+    try:
+        token_id, plaintext = await _mint_token(user_id=user_id, name=name, scopes=list(body.scopes), session=current_user)
+    except SessionEndedError as exc:
+        # The password changed, or the account was switched off, after this session was checked: the mint was
+        # ordered after that change by the database and created nothing.
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Session ended by a password or account change; sign in again",
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from exc
 
     # Re-read the row to surface server-generated created_at — saves us a SELECT race.
     active, _revoked = await _list_user_tokens(user_id)

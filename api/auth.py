@@ -124,6 +124,63 @@ def _issued_at(payload: Mapping[str, Any]) -> float:
         return 0.0
 
 
+CREDENTIAL_CLAIM = "pwc"
+"""The JWT claim naming the password a session was issued under.
+
+Its value is ``users.password_changed_at`` exactly as the sign-in read it, in whole microseconds since the
+epoch (0 for a password never changed): :func:`credential_version`. It is a value of the database's own clock
+that the API only copies, so deciding whether a session predates a change compares two database values and
+never the API's clock with PostgreSQL's (gm-catalog-api-fps4).
+"""
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_MICROSECOND = timedelta(microseconds=1)
+
+
+def credential_version(password_changed_at: Any) -> int:
+    """``users.password_changed_at`` as whole microseconds since the epoch; 0 when the password never changed.
+
+    Exact (integer arithmetic on the datetime), so a value read at sign-in and the same value read again
+    compare equal whatever their precision: a whole-second value from an older row stays that whole second.
+    """
+    if not isinstance(password_changed_at, datetime):
+        return 0
+    moment = password_changed_at if password_changed_at.tzinfo is not None else password_changed_at.replace(tzinfo=UTC)
+    return (moment - _EPOCH) // _MICROSECOND
+
+
+def session_credential_basis(payload: Mapping[str, Any]) -> int:
+    """The latest ``password_changed_at`` (microseconds) the session in ``payload`` may still stand under.
+
+    A token carrying :data:`CREDENTIAL_CLAIM` names it. One issued before the claim existed falls back to
+    the old rule, ``iat <= password_changed_at`` revokes, read on the API's clock: such tokens all expire
+    within one token lifetime of the release, and the Valkey marker still covers them.
+    """
+    claimed = payload.get(CREDENTIAL_CLAIM)
+    if isinstance(claimed, int) and not isinstance(claimed, bool):
+        return claimed
+    return round(_issued_at(payload) * 1_000_000) - 1
+
+
+def session_basis_timestamp(payload: Mapping[str, Any]) -> datetime:
+    """:func:`session_credential_basis` as a timestamp, for a query to compare with ``password_changed_at``."""
+    return _EPOCH + session_credential_basis(payload) * _MICROSECOND
+
+
+def session_outlived_by_password_change(payload: Mapping[str, Any], password_changed_at: Any) -> bool:
+    """Whether the account's password changed after the session in ``payload`` was issued.
+
+    ``password_changed_at`` is the users row the request already reads (``validate_token``, ``require_admin``),
+    so a committed change ends every earlier session on its next request, from the database alone: no marker
+    lifetime has to match the API's token lifetime. A sign-in that read the row after the change names the new
+    value and stands at once; one that read it before (even while the change was committing) names an older
+    value and is refused.
+    """
+    if not isinstance(password_changed_at, datetime):
+        return False  # never changed: nothing to have outlived
+    return credential_version(password_changed_at) > session_credential_basis(payload)
+
+
 def _marker_time(value: Any) -> float:
     """A stored marker as seconds; an unreadable one counts as "now" so it revokes rather than grants."""
     try:
@@ -133,9 +190,18 @@ def _marker_time(value: Any) -> float:
 
 
 # One password write, wherever it comes from (change, reset, the operator CLI): the new hash and its
-# timestamp, then every app token of the account. The ``password_changed`` marker ends the JWT sessions;
-# app tokens carry no expiry, so only revoking the rows themselves ends those.
-SET_PASSWORD_SQL = "UPDATE users SET hashed_password = %s, password_changed_at = NOW(), updated_at = NOW() WHERE id = %s::uuid"  # noqa: S105 - SQL, not a secret
+# timestamp, then every app token of the account. ``password_changed_at`` ends the JWT sessions (every
+# request reads it, see ``session_outlived_by_password_change``; the ``password_changed`` marker in Valkey is
+# a second, earlier check); app tokens carry no expiry, so only revoking the rows themselves ends those.
+# The timestamp only ever moves forward, by at least a microsecond: a session names the value it signed in
+# under, so a change that wrote an equal or earlier value (a transaction that began before the previous
+# change committed, or a database clock stepped back) would leave that session standing.
+SET_PASSWORD_SQL = """UPDATE users
+SET hashed_password = %s,
+    password_changed_at = GREATEST(clock_timestamp(), password_changed_at + interval '1 microsecond'),
+    updated_at = NOW()
+WHERE id = %s::uuid
+"""  # noqa: S105 - SQL, not a secret
 REVOKE_APP_TOKENS_SQL = "UPDATE app_tokens SET revoked_at = NOW() WHERE user_id = %s::uuid AND revoked_at IS NULL"
 
 
@@ -351,6 +417,7 @@ def create_challenge_token(
     issued_at: float | None = None,
     *,
     jti: str | None = None,
+    credential: int | None = None,
 ) -> str:
     """Create a short-lived 2FA challenge JWT (5 min TTL).
 
@@ -361,6 +428,9 @@ def create_challenge_token(
     is deliberately slow (PBKDF2, 600k iterations), and a password change that
     commits inside that window must invalidate the credential derived from the
     old password — which only works if ``iat`` predates the change marker.
+
+    ``credential`` is the :data:`CREDENTIAL_CLAIM` the sign-in read; the access token the challenge turns
+    into carries it on.
     """
     expire = datetime.now(UTC) + timedelta(minutes=5)
     payload: dict[str, Any] = {
@@ -371,6 +441,8 @@ def create_challenge_token(
         "iat": issued_at if issued_at is not None else credential_timestamp(),
         "jti": jti if jti is not None else secrets.token_hex(16),
     }
+    if credential is not None:
+        payload[CREDENTIAL_CLAIM] = credential
     header = b64url_encode(json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode())
     body = b64url_encode(json.dumps(payload, separators=(",", ":")).encode())
     signing_input = f"{header}.{body}".encode("ascii")
