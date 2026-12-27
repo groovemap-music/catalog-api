@@ -776,6 +776,11 @@ class TestTwoFactorVerifyFull:
         data = response.json()
         assert "access_token" in data
         assert data["token_type"] == "bearer"
+        # Only now, with the second factor proven, is the address remembered as one the account signs in from.
+        from api import login_throttle
+
+        remembered = [c for c in mock_valkey.eval.await_args_list if c.args[0] == login_throttle._REMEMBER_ADDRESS]
+        assert [c.args[2:4] for c in remembered] == [(login_throttle.known_key(TEST_USER_ID), f"password_changed:{TEST_USER_ID}")]
 
     def test_verify_invalid_totp_code_returns_401_and_increments_attempts(
         self,
@@ -1687,6 +1692,14 @@ class TestChangePassword:
         mock_valkey.setex.assert_called()
         valkey_call_args = mock_valkey.setex.call_args
         assert valkey_call_args[0][0].startswith("password_changed:")
+        # The addresses that signed in with the old password are forgotten, inside the change and after it.
+        forgotten = [c for c in mock_valkey.delete.await_args_list if c.args == (f"login_known:{TEST_USER_ID}",)]
+        assert len(forgotten) == 2
+        # ...and then the caller's own address is remembered: they just proved the current password.
+        from api import login_throttle
+
+        remembered = [c for c in mock_valkey.eval.await_args_list if c.args[0] == login_throttle._REMEMBER_ADDRESS]
+        assert [c.args[2] for c in remembered] == [login_throttle.known_key(TEST_USER_ID)]
 
     def test_change_password_revokes_app_tokens(
         self,

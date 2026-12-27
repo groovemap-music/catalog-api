@@ -31,6 +31,7 @@ deployment runbook; run it where the API's `POSTGRES_*` and `VALKEY_*` settings 
 catalog-admin-setup --email admin@example.com            # create an operator, or promote an account
 catalog-admin-setup --reset-password user@example.com    # reset any account's password; roles unchanged
 catalog-admin-setup --demote admin@example.com           # remove operator rights; the account stays
+catalog-admin-setup --unlock user@example.com            # clear the account's failed-sign-in locks
 catalog-admin-setup --list                               # list operators
 ```
 
@@ -39,6 +40,7 @@ catalog-admin-setup --list                               # list operators
 | `--email` | Sets it (creates the account if it does not exist) | Yes | Yes, for an existing account |
 | `--reset-password` | Never | Yes | Yes |
 | `--demote` | Clears it | No | Admin sessions only (every admin request re-reads `is_admin`) |
+| `--unlock` | Never | No | No |
 
 Granting operator rights is only ever `--email`. To reset a password, for an operator or an
 ordinary user, use `--reset-password`: it refuses an email with no account, never creates one,
@@ -59,6 +61,26 @@ New passwords must contain at least 12 characters and must not be on the common-
 Self-service registration is off by default (`REGISTRATION_ENABLED=false`), so on a new install
 `--email` creates the first account; sign in with it, and the register endpoint stays closed
 until you set `REGISTRATION_ENABLED=true`.
+
+## Failed sign-in locks
+
+Wrong passwords on `/api/auth/login` and `/api/admin/auth/login` lock sign-in (`429` with
+`Retry-After`, at most 15 minutes) at two levels: for one account from one client address after 3
+free failures, and account-wide after 10 free failures from addresses the account has never signed
+in from. The account-wide lock never applies to an address the account finished signing in from
+(second factor and operator check included) in the last 90 days, so a stranger guessing from many
+addresses cannot lock the owner out of their usual address. A user at a new address can be refused
+while it holds. A password change or reset, through the API or with `--email` / `--reset-password`,
+forgets every remembered address of the account; so does account erasure. A change or reset through
+the API then remembers the address it came from, and the CLI's password writes clear the account's
+locks as `--unlock` does, so a stranger holding the lock cannot keep the owner out of the password they
+just set.
+
+`catalog-admin-setup --unlock EMAIL` clears every lock and failure count of the account, account-wide
+and for each address, at once. It reads nothing from PostgreSQL and asks for no password; run it where
+the API's `VALKEY_*` settings apply. The addresses the account signed in from stay remembered. The
+client address is the one Uvicorn resolves for peers in `FORWARDED_ALLOW_IPS`, so behind the reverse
+proxy it is the caller's real address, and a caller cannot choose it with a header.
 
 ## Deactivating an account
 

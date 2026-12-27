@@ -1,5 +1,6 @@
 """Shared JWT authentication utilities."""
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -8,6 +9,7 @@ import os
 import secrets
 import time
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -179,6 +181,29 @@ def _verify_password(plain_password: str, hashed_password: str) -> bool:
         return False
 
 
+# PBKDF2 at 600,000 iterations costs about 80 ms of CPU per call. Run inline on the service's one event loop,
+# every sign-in, known account or not, held up every other request for that long (re-judge 2026-12-26 F17).
+# hashlib releases the GIL inside pbkdf2_hmac, so a worker thread runs it alongside the loop. The pool is its
+# own, so a burst of sign-ins queues here instead of taking every thread of the default executor that the
+# rest of the service's blocking work (asyncio.to_thread) shares, and at most this many hashes run at once.
+_HASH_WORKERS = max(1, min(4, os.process_cpu_count() or 1))
+_hash_executor = ThreadPoolExecutor(max_workers=_HASH_WORKERS, thread_name_prefix="pbkdf2")
+
+
+async def hash_password(password: str) -> str:
+    """:func:`_hash_password` on the hashing pool, so the event loop keeps serving other requests."""
+    return await asyncio.get_running_loop().run_in_executor(_hash_executor, _hash_password, password)
+
+
+async def verify_password(plain_password: str, hashed_password: str) -> bool:
+    """:func:`_verify_password` on the hashing pool, so the event loop keeps serving other requests.
+
+    Sign-in calls this exactly once on every path, against the stored hash or ``_DUMMY_HASH`` (same cost)
+    for an unknown account, so a known and an unknown account take the same time.
+    """
+    return await asyncio.get_running_loop().run_in_executor(_hash_executor, _verify_password, plain_password, hashed_password)
+
+
 def _needs_rehash(hashed_password: str) -> bool:
     """True when the stored hash is weaker than what a new hash would get (older format or lower cost)."""
     try:
@@ -199,7 +224,7 @@ async def rehash_if_outdated(pool: Any, user_id: str, password: str, stored_hash
     if pool is None or not _needs_rehash(stored_hash):
         return
     try:
-        new_hash = _hash_password(password)
+        new_hash = await hash_password(password)
         async with pool.connection() as conn, conn.cursor() as cur:
             await execute_sql(
                 cur,

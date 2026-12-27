@@ -28,16 +28,17 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 import api.activity as activity
+from api import login_throttle
 from api.admin_auth import longest_token_lifetime_seconds
 from api.audit_log import record_audit_entry
 from api.auth import (
-    _hash_password,
-    _verify_password,
     credential_timestamp,
     decrypt_totp_secret,
     get_totp_encryption_key,
+    hash_password,
     password_changed_key,
     password_changed_marker_value,
+    verify_password,
 )
 from api.cache import RecommendCache
 from api.dependencies import UnifiedAuth, require_admin, require_user, require_user_or_app_token
@@ -516,7 +517,7 @@ async def _verify_erasure_credentials(user_id: str, body: ErasureRequest) -> Non
 
     if not user:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
-    if not _verify_password(body.password, user["hashed_password"]):
+    if not await verify_password(body.password, user["hashed_password"]):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Incorrect password")
 
     if not user.get("totp_enabled") or not user.get("totp_secret"):
@@ -543,6 +544,8 @@ async def _erase_postgres(user_id: str, subject_id: UUID, requested_at: datetime
     no record.
     """
     pool = _require_pool()
+    # Hashed before the transaction opens, so no row lock waits on the hash.
+    unusable_hash = await hash_password(secrets.token_urlsafe(32))
     async with pool.connection() as conn, conn.transaction(), conn.cursor(row_factory=dict_row) as cur:
         await execute_sql(cur, _ENABLE_ERASURE, ())
 
@@ -580,7 +583,7 @@ async def _erase_postgres(user_id: str, subject_id: UUID, requested_at: datetime
         await execute_sql(
             cur,
             _SOFT_ERASE_USER,
-            (f"erased+{user_id}@{_ERASED_EMAIL_DOMAIN}", _hash_password(secrets.token_urlsafe(32)), user_id),
+            (f"erased+{user_id}@{_ERASED_EMAIL_DOMAIN}", unusable_hash, user_id),
         )
 
     erasure_id = str(record["id"]) if record else ""
@@ -664,6 +667,8 @@ async def _erase_valkey(user_id: str) -> str | None:
                     valkey_key(f"sync:lock:{user_id}"),
                     valkey_key(f"sync:cooldown:{user_id}"),
                     totp_step_key(user_id),
+                    # The addresses the account signed in from (api/login_throttle.py), kept up to 90 days.
+                    login_throttle.known_key(user_id),
                 ]
             )
         )

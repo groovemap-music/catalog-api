@@ -125,6 +125,9 @@ class _Revoker:
         self.db.log.append("stamp")
         self.stamped.append(user_id)
 
+    def clear_sign_in_locks(self, email: str) -> None:
+        self.db.log.append(f"unlock {email}")
+
 
 USER_ID = "00000000-0000-4000-8000-000000000001"
 
@@ -170,7 +173,7 @@ def test_add_admin_promoting_an_account_signs_out_every_session_inside_the_trans
 
     assert fake.statements("SET is_admin = TRUE")
     assert fake.log.index("stamp") < fake.log.index("commit"), "the marker is stamped before the commit"
-    assert fake.log[-1] == "stamp", "and again after it"
+    assert fake.log[fake.log.index("commit") + 1] == "stamp", "and again after it"
     assert fake.statements("password_changed_at = NOW()")
     assert fake.statements("UPDATE app_tokens SET revoked_at = NOW()")
     assert "promoted to operator" in capsys.readouterr().out
@@ -279,6 +282,7 @@ def test_session_revoker_stamps_the_marker_the_api_reads(monkeypatch: pytest.Mon
     client = fakeredis.FakeValkey(server=server, decode_responses=True)
     monkeypatch.setattr(admin_setup.valkey.Valkey, "from_url", MagicMock(return_value=client))
     revoker = admin_setup.SessionRevoker.from_env()
+    client.hset(f"login_known:{USER_ID}", "some-address", "1")
     before = time.time()
 
     revoker.stamp(USER_ID)
@@ -286,6 +290,8 @@ def test_session_revoker_stamps_the_marker_the_api_reads(monkeypatch: pytest.Mon
     key = f"password_changed:{USER_ID}"
     assert float(client.get(key)) >= before
     assert client.ttl(key) >= 45 * 60
+    # The addresses that signed in with the old password are forgotten, as the API's password write does.
+    assert not client.exists(f"login_known:{USER_ID}")
 
     async def reasons() -> tuple[str | None, str | None]:
         api_side = fakeredis.FakeAsyncValkey(server=server, decode_responses=True)
@@ -429,3 +435,108 @@ def test_main_reports_a_refused_operation_and_exits_1(monkeypatch: pytest.Monkey
         admin_setup.main()
     assert exc.value.code == 1
     assert "❌ 'a@example.com' is not an operator." in capsys.readouterr().out
+
+
+# --------------------------------------------------------------------------- #
+# --unlock: clear an account's failed-sign-in locks
+# --------------------------------------------------------------------------- #
+def _locked_account(client: Any, email: str, addresses: list[str], known: str) -> None:
+    """Write the keys a locked account has, exactly as ``api.login_throttle`` names them."""
+    from api import login_throttle
+
+    for address in addresses:
+        pair_fail, pair_lock, acct_fail, acct_lock = login_throttle._keys(email, address)
+        client.set(pair_fail, "5", ex=3600)
+        client.set(pair_lock, str(time.time() + 900), ex=900)
+    client.set(acct_fail, "14", ex=3600)
+    client.set(acct_lock, str(time.time() + 900), ex=900)
+    client.hset(login_throttle.known_key(known), login_throttle._known_field(known, "198.51.100.7"), "1")
+
+
+def test_unlock_clears_every_lock_and_counter_of_the_account_only(capsys: pytest.CaptureFixture[str]) -> None:
+    import fakeredis
+
+    from api import login_throttle
+
+    client = fakeredis.FakeValkey(server=fakeredis.FakeServer(server_type="valkey"), decode_responses=True)
+    _locked_account(client, "victim@example.com", ["203.0.113.1", "203.0.113.2"], known="victim-user-id")
+    _locked_account(client, "bystander@example.com", ["203.0.113.1"], known="bystander-user-id")
+    legacy = f"login_lock:{login_throttle._account_digest('victim@example.com')}"  # the account-only key of v0.20.0
+    client.set(legacy, str(time.time() + 900), ex=900)
+    bystander = sorted(k for k in client.keys("*") if login_throttle._account_digest("bystander@example.com") in k)
+
+    removed = admin_setup.unlock_sign_in(client, " Victim@Example.com ")
+
+    victim = login_throttle._account_digest("victim@example.com")
+    assert removed == 7  # two addresses x (counter, lock), the account counter and lock, the legacy lock
+    assert not [k for k in client.keys("*") if victim in k]
+    assert client.exists(login_throttle.known_key("victim-user-id"))  # known addresses stay known
+    assert sorted(k for k in client.keys("*") if login_throttle._account_digest("bystander@example.com") in k) == bystander
+    assert "✅ Sign-in for 'victim@example.com' unlocked; 7 lock and counter keys removed." in capsys.readouterr().out
+
+
+def test_unlock_says_so_when_there_was_nothing_to_clear(capsys: pytest.CaptureFixture[str]) -> None:
+    import fakeredis
+
+    client = fakeredis.FakeValkey(server=fakeredis.FakeServer(server_type="valkey"), decode_responses=True)
+    assert admin_setup.unlock_sign_in(client, "nobody@example.com") == 0
+    assert "had no sign-in lock or failure count" in capsys.readouterr().out
+
+
+def test_unlock_reports_valkey_being_unreachable() -> None:
+    client = MagicMock()
+    client.scan_iter = MagicMock(side_effect=ValkeyConnectionError("down"))
+    with pytest.raises(admin_setup.AdminSetupError, match="Could not reach Valkey to clear the sign-in lock"):
+        admin_setup.unlock_sign_in(client, "victim@example.com")
+
+
+def test_main_unlock_uses_the_apis_valkey_and_needs_no_password_or_database(monkeypatch: pytest.MonkeyPatch) -> None:
+    _run_main(monkeypatch, ["--unlock", "victim@example.com"])
+    client = MagicMock()
+    monkeypatch.setattr(admin_setup.valkey.Valkey, "from_url", MagicMock(return_value=client))
+    build = MagicMock(side_effect=AssertionError("--unlock must not need PostgreSQL"))
+    monkeypatch.setattr(admin_setup, "_build_conninfo", build)
+    with patch.object(admin_setup, "unlock_sign_in") as unlock, patch.object(admin_setup.getpass, "getpass") as mock_getpass:
+        admin_setup.main()
+    assert [c.args for c in unlock.call_args_list] == [(client, "victim@example.com")]
+    assert not mock_getpass.called
+
+
+def test_main_unlock_reports_a_failure_and_exits_1(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    _run_main(monkeypatch, ["--unlock", "victim@example.com"])
+    monkeypatch.setattr(admin_setup.valkey.Valkey, "from_url", MagicMock(return_value=MagicMock()))
+    with (
+        patch.object(admin_setup, "unlock_sign_in", side_effect=admin_setup.AdminSetupError("Could not reach Valkey")),
+        pytest.raises(SystemExit) as exc,
+    ):
+        admin_setup.main()
+    assert exc.value.code == 1
+    assert "❌ Could not reach Valkey." in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("command", ["reset", "promote"])
+def test_a_cli_password_write_clears_the_accounts_sign_in_locks_after_the_commit(db: Any, command: str) -> None:
+    """The write forgets every known address; clearing the locks keeps a stranger from holding the owner out."""
+    fake = db((USER_ID, False, True))
+    revoker = _Revoker(fake)
+    if command == "reset":
+        admin_setup.reset_password("conninfo", "Owner@Example.com", "cobalt-heron-lantern-42", revoker)  # type: ignore[arg-type]
+    else:
+        admin_setup.add_admin("conninfo", "Owner@Example.com", "cobalt-heron-lantern-42", revoker)  # type: ignore[arg-type]
+    assert fake.log.index("commit") < fake.log.index("unlock owner@example.com")
+
+
+def test_the_revoker_clears_locks_and_reports_a_failure_without_raising(capsys: pytest.CaptureFixture[str]) -> None:
+    import fakeredis
+
+    from api import login_throttle
+
+    client = fakeredis.FakeValkey(server=fakeredis.FakeServer(server_type="valkey"), decode_responses=True)
+    _locked_account(client, "owner@example.com", ["203.0.113.1"], known="owner-id")
+    admin_setup.SessionRevoker(client=client, ttl_seconds=60).clear_sign_in_locks("owner@example.com")
+    assert not [k for k in client.keys("*") if login_throttle._account_digest("owner@example.com") in k]
+
+    broken = MagicMock()
+    broken.scan_iter = MagicMock(side_effect=ValkeyConnectionError("down"))
+    admin_setup.SessionRevoker(client=broken, ttl_seconds=60).clear_sign_in_locks("owner@example.com")
+    assert "run --unlock owner@example.com if sign-in is refused" in capsys.readouterr().out

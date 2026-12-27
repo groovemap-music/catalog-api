@@ -125,7 +125,7 @@ def _mock_eval(script: str, *_args: Any) -> Any:
     """Answer each Valkey script the API runs with its "nothing stored yet" result."""
     from api.totp_replay import CLAIM_STEP_SCRIPT
 
-    return 1 if script == CLAIM_STEP_SCRIPT else [0, 1]
+    return 1 if script == CLAIM_STEP_SCRIPT else [0, 1, 1]
 
 
 @pytest.fixture

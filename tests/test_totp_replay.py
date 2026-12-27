@@ -60,7 +60,7 @@ class StepStore:
         if self.down:
             raise ValkeyConnectionError("connection refused")
         if script != CLAIM_STEP_SCRIPT:
-            return [0, 1]
+            return [0, 1, 1]
         assert numkeys == 1
         key, step, ttl = str(args[0]), int(args[1]), int(args[2])
         stored = self.data.get(key)
@@ -409,4 +409,4 @@ def test_the_shared_mock_accepts_a_fresh_step() -> None:
     from tests.conftest import _mock_eval
 
     assert _mock_eval(CLAIM_STEP_SCRIPT, 1, "k", "1", "120") == 1
-    assert _mock_eval("return 1", 2) == [0, 1]
+    assert _mock_eval("return 1", 2) == [0, 1, 1]
