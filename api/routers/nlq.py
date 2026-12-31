@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 import structlog
@@ -19,7 +20,7 @@ from api.dependencies import authenticate_app_token, is_app_token, validate_toke
 from api.limiter import caller_key_func, limiter
 from api.nlq.budget import DailyQueryBudget
 from api.nlq.config import NLQConfig
-from api.nlq.engine import OUTCOME_ANSWERED, NLQContext, NLQEngine, NLQResult
+from api.nlq.engine import OUTCOME_ANSWERED, ModelProviderError, NLQContext, NLQEngine, NLQResult
 from api.nlq.suggestions import build_suggestions
 from api.nlq.tools import get_authenticated_tool_schemas
 from api.telemetry import (
@@ -262,6 +263,31 @@ async def _refuse_uncached(user_id: str | None) -> JSONResponse | None:
     return _refuse(NLQ_OVER_BUDGET, message, 429, headers={"Retry-After": str(refusal.retry_after)})
 
 
+_PROVIDER_FAILURE_MESSAGE = "The question service could not reach its model provider; try again shortly"
+_PROVIDER_RETRY_AFTER = "30"
+
+
+async def _give_back_allowance(exc: ModelProviderError, user_id: str | None, spent_at: datetime | None) -> None:
+    """Return the caller's place in the daily budgets when the provider failed before producing any reply."""
+    if exc.replied:
+        return
+    try:
+        await _budget.refund(user_id, now=spent_at)
+    except Exception as refund_exc:  # a failed refund must not hide the provider answer the caller is owed
+        logger.warning("⚠️ NLQ allowance refund failed", error_type=type(refund_exc).__name__)
+
+
+def _provider_failure_response(exc: ModelProviderError) -> JSONResponse:
+    """503 when the provider is unreachable or busy (a later try can work), else 502 (it rejected the request)."""
+    logger.error("❌ NLQ model provider error", error_type=exc.cause_type, replied=exc.replied)
+    unavailable = exc.unavailable
+    return JSONResponse(
+        content={"error": _PROVIDER_FAILURE_MESSAGE},
+        status_code=503 if unavailable else 502,
+        headers={"Retry-After": _PROVIDER_RETRY_AFTER} if unavailable else None,
+    )
+
+
 @router.post("/api/nlq/query")
 @limiter.limit(_query_rate_limit, key_func=caller_key_func)
 async def nlq_query(request: Request, body: NLQQueryRequest) -> Any:
@@ -315,6 +341,7 @@ async def nlq_query(request: Request, body: NLQQueryRequest) -> Any:
     # Only a query the cache cannot answer reaches the model, so only that one needs a
     # signed-in caller and a place in the daily budgets. Checked here, before either
     # response mode, so a streaming client gets the refusal as a plain HTTP status.
+    spent_at = datetime.now(UTC)
     if cached_data is None:
         refusal = await _refuse_uncached(user_id)
         if refusal is not None:
@@ -323,7 +350,7 @@ async def nlq_query(request: Request, body: NLQQueryRequest) -> Any:
     # Streaming clients get an event stream regardless of cache state — a cache
     # hit is replayed as synthetic SSE events inside _stream_response.
     if wants_stream:
-        return _stream_response(body.query, user_id, body.context, cached=cached_data, personal_tools=personal_tools)
+        return _stream_response(body.query, user_id, body.context, cached=cached_data, personal_tools=personal_tools, spent_at=spent_at)
 
     with api_span(SPAN_NLQ):
         if cached_data is not None:
@@ -342,6 +369,10 @@ async def nlq_query(request: Request, body: NLQQueryRequest) -> Any:
         # counted on both sides of the call rather than only on success.
         try:
             result = await _engine.run(body.query, ctx)
+        except ModelProviderError as exc:
+            record_nlq_request(NLQ_ERROR)
+            await _give_back_allowance(exc, user_id, spent_at)
+            return _provider_failure_response(exc)
         except Exception:
             record_nlq_request(NLQ_ERROR)
             raise
@@ -374,6 +405,7 @@ def _stream_response(
     context: dict[str, Any] | None,
     cached: dict[str, Any] | None = None,
     personal_tools: bool = True,
+    spent_at: datetime | None = None,
 ) -> EventSourceResponse:
     """Return an SSE EventSourceResponse that streams NLQ status and result.
 
@@ -444,6 +476,12 @@ def _stream_response(
 
                 try:
                     result = await engine_task
+                except ModelProviderError as exc:
+                    record_nlq_request(NLQ_ERROR)
+                    logger.error("❌ NLQ model provider error", error_type=exc.cause_type, replied=exc.replied)
+                    await _give_back_allowance(exc, user_id, spent_at)
+                    yield {"event": "error", "data": json.dumps({"error": _PROVIDER_FAILURE_MESSAGE})}
+                    return
                 except Exception as exc:
                     record_nlq_request(NLQ_ERROR)
                     logger.error("❌ NLQ engine error", error=str(exc), exc_info=True)

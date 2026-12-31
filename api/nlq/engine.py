@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import structlog
+from anthropic import APIConnectionError, APIError, APIStatusError, APITimeoutError
 from common.media import family_ids as _media_family_ids
 
 from api.nlq.config import NLQ_MAX_OUTPUT_TOKENS
@@ -114,6 +115,23 @@ class NLQResult:
     outcome: str = OUTCOME_ANSWERED
 
 
+class ModelProviderError(Exception):
+    """The model provider failed the query (outage, rate limit, rejected key or model).
+
+    ``replied`` is True when the provider had already answered an earlier turn of this query, so model
+    work was spent; False when it failed before any reply, so the caller's allowance can be returned.
+    ``unavailable`` is True for a failure that a later try can clear (connection, timeout, 429, 5xx).
+    """
+
+    def __init__(self, cause: APIError, *, replied: bool) -> None:
+        super().__init__(type(cause).__name__)
+        self.cause_type = type(cause).__name__
+        self.replied = replied
+        self.unavailable = isinstance(cause, APIConnectionError | APITimeoutError) or (
+            isinstance(cause, APIStatusError) and (cause.status_code == 429 or cause.status_code >= 500)
+        )
+
+
 # ── Engine ───────────────────────────────────────────────────────────────
 
 
@@ -175,13 +193,16 @@ class NLQEngine:
         response = None
 
         for _iteration in range(self._config.max_iterations):
-            response = await self._client.messages.create(
-                model=self._config.model,
-                system=system_prompt,
-                messages=messages,
-                tools=tools,
-                max_tokens=NLQ_MAX_OUTPUT_TOKENS,
-            )
+            try:
+                response = await self._client.messages.create(
+                    model=self._config.model,
+                    system=system_prompt,
+                    messages=messages,
+                    tools=tools,
+                    max_tokens=NLQ_MAX_OUTPUT_TOKENS,
+                )
+            except APIError as exc:
+                raise ModelProviderError(exc, replied=_iteration > 0) from exc
 
             if response.stop_reason == "refusal":
                 logger.warning("⚠️ NLQ model refused the query", stop_reason="refusal", tools_used=len(tools_used))
