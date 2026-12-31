@@ -85,7 +85,16 @@ A request that fails because a dependency is unreachable answers `503` with
 `{"detail": "A service this request needs is temporarily unavailable; please try again shortly"}`
 and `Retry-After: 30`, never the error text (`api/dependency_errors.py`). That covers Neo4j
 connection loss, Valkey being unreachable, timing out, full or read-only, and PostgreSQL connection
-loss or a pool that cannot connect. Other errors stay 500. Sign-in checks the new token against the
+loss or a pool that cannot connect. Other errors stay 500.
+
+**Frozen graph store.** A Neo4j that accepts connections and never answers would hold a request for
+over a minute. The API probes it every second (`RETURN 1`, 2 s limit, `api/neo4j_gate.py`). Two probe
+timeouts in a row, or one refused or dropped connection, shut a gate: graph requests then answer the
+`503` above at once, and a warning with `alert=neo4j_gate_shut` is logged once. A frozen store shuts the
+gate in about 5 s. A probe timeout while all 50 Bolt connections are lent out and sessions are still
+completing counts as busy, not down. The probe keeps running while the gate is shut, so the first
+answer reopens it without a restart. If the driver's own circuit breaker is open (30 s recovery
+timeout, plus its 5 s reconnect cooldown), recovery takes up to about 35 s after the store is back. Sign-in checks the new token against the
 same revocation lookup every request makes before returning it. With Valkey unreachable, sign-in
 is therefore a 503 and issues no token, instead of a 200 with a token that every later request
 rejects. Request, database, and cache timings are

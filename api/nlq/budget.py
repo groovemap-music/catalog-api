@@ -93,6 +93,33 @@ class DailyQueryBudget:
             return Refusal(scope="all", retry_after=seconds_until_reset(now))
         return None
 
+    async def refund(self, user_id: str | None = None, *, now: datetime | None = None) -> None:
+        """Give back the run :meth:`try_spend` took, because the model produced no reply for it.
+
+        ``now`` should be the time the run was taken, so a refund after UTC midnight returns the
+        counters it took from, not today's.
+        """
+        day = (now or datetime.now(UTC)).astimezone(UTC).date()
+        if user_id is not None and self._per_user_limit > 0:
+            await self._decrement(day, f"user:{user_id}")
+        if self._limit > 0:
+            await self._decrement(day, "all")
+
+    async def _decrement(self, day: date, scope: str) -> None:
+        if self._valkey is not None:
+            key = _counter_key(day, scope)
+            try:
+                count = int(await self._valkey.decr(key))
+                if count >= 0:
+                    return
+                # Nothing was counted there (the spend fell back to this process's count): the DECR created the
+                # key at -1 with no expiry, so remove it rather than leave a key without a TTL, and refund locally.
+                await self._valkey.delete(key)
+            except Exception as exc:
+                logger.warning("⚠️ NLQ daily budget refund failed in the shared counter", error_type=type(exc).__name__)
+        if self._local_day == day and self._local_counts.get(scope, 0) > 0:
+            self._local_counts[scope] -= 1
+
     async def _increment(self, day: date, scope: str) -> int:
         count = await self._shared_increment(day, scope)
         return self._local_increment(day, scope) if count is None else count

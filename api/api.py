@@ -10,7 +10,7 @@ import secrets
 import sys
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from importlib.metadata import metadata
 from pathlib import Path
@@ -87,6 +87,7 @@ from api.genre_tree_store import run_refresh_loop as run_genre_tree_loop
 from api.import_cache import run_import_cache_watch
 from api.ledger_refresh import run_refresh_loop
 from api.limiter import default_rate_limit, limiter
+from api.neo4j_gate import Neo4jGate, install_neo4j_gate
 from api.neo4j_timeouts import install_neo4j_timeout_handler
 from api.notifications import ResendNotificationChannel
 from api.queries.rarity_queries import run_rarity_membership_refresh
@@ -387,6 +388,19 @@ def _notification_channel(config: ApiConfig) -> ResendNotificationChannel | None
     )
 
 
+async def _turn_ask_off(config: ApiConfig, anthropic_client: Any) -> None:
+    """Unwire Ask after the model check says its model cannot be used; the rest of the API keeps running."""
+    from api.nlq.config import NLQConfig  # noqa: PLC0415
+
+    _nlq_router.configure(replace(NLQConfig.from_env(), enabled=False), None, _valkey, jwt_secret=config.jwt_secret_key)
+    _extraction_analysis_router.configure(
+        discogs_root=os.environ.get("DISCOGS_DATA_ROOT"),
+        musicbrainz_root=os.environ.get("MUSICBRAINZ_DATA_ROOT"),
+        anthropic_client=None,
+    )
+    await anthropic_client.close()
+
+
 def _configure_routers(
     config: ApiConfig,
     pool: AsyncPostgreSQLPool,
@@ -498,6 +512,8 @@ async def _start_service(_app: FastAPI) -> _LifecycleResources:
     neo4j = _create_neo4j(config)
     if neo4j is not None:
         _neo4j = neo4j
+        _app.state.neo4j_gate = install_neo4j_gate(neo4j)
+        _app.state.neo4j_gate.start()
     _dependency_health = build_dependency_health(pool, valkey, _neo4j)
     await check_credential_encryption(config, pool)
     anthropic_client = _configure_routers(config, pool, valkey, _neo4j)
@@ -505,7 +521,9 @@ async def _start_service(_app: FastAPI) -> _LifecycleResources:
         from api.nlq.config import NLQConfig  # noqa: PLC0415
         from api.nlq.model_check import ensure_model_served  # noqa: PLC0415
 
-        await ensure_model_served(anthropic_client, NLQConfig.from_env().model)
+        if not await ensure_model_served(anthropic_client, NLQConfig.from_env().model):
+            await _turn_ask_off(config, anthropic_client)
+            anthropic_client = None
     logger.info("✅ API service ready", port=API_PORT)
 
     await _activity.ensure_startup_partitions()
@@ -618,6 +636,9 @@ async def _cancel_tasks(tasks: list[asyncio.Task[Any]]) -> None:
 
 async def _stop_service(_app: FastAPI, resources: _LifecycleResources) -> None:
     logger.info("🔧 API service shutting down...")
+    neo4j_gate = getattr(_app.state, "neo4j_gate", None)
+    if isinstance(neo4j_gate, Neo4jGate):
+        await neo4j_gate.stop()
     await _cancel_tasks(list(_running_syncs.values()))
     await _cancel_tasks(list(_admin_router._tracking_tasks.values()))
     if hasattr(_app.state, "prewarm_task"):

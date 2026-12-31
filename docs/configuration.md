@@ -324,10 +324,22 @@ API does not schedule or coordinate ingestion.
 | `FORWARDED_ALLOW_IPS` | `172.20.0.0/16` | Trusted proxy addresses for Uvicorn |
 | `GROOVEMAP_SOURCE_REVISION` | build revision | Exact source revision linked from OpenAPI metadata |
 
-When NLQ is enabled and has a key, startup asks the Anthropic Models API for `NLQ_MODEL`. The API
-refuses to start if the provider does not serve that id (retired or misspelled). If the check itself
-cannot run (network failure, provider outage, rejected key), it logs an error and startup continues.
-The same model and client serve the admin extraction-analysis AI prompt.
+When NLQ is enabled and has a key, startup asks the Anthropic Models API about `NLQ_MODEL` and reads
+its `lifecycle`:
+
+- `active`: Ask stays on.
+- `deprecated`: Ask stays on and a warning names the `retires_at` date. Move `NLQ_MODEL` before then.
+- `retired`, or an id the provider does not know (404): Ask and the admin extraction-analysis AI prompt
+  are turned off, an error with `alert=nlq_model_unavailable` is logged, and the API stays up. Set
+  `NLQ_MODEL` to a current model id and restart.
+- The check itself cannot run (network failure, provider outage, rejected key): it logs an error and
+  Ask stays on.
+
+When the provider fails a question after startup, `/api/nlq/query` answers JSON `502` (the provider
+rejected the request, for example a bad key) or `503` with `Retry-After: 30` (unreachable, timed out,
+rate limited or overloaded), and the streaming form sends an `error` event. A question the model never
+answered is not counted against the caller's daily allowance (per-user and global); one it had already
+answered a turn of stays counted.
 
 See the [logging guide](logging-guide.md) for the API's logging behavior.
 

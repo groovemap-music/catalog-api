@@ -1,6 +1,7 @@
 """The configured NLQ model must be one the provider serves, and its replies must have room."""
 
 import os
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -45,17 +46,53 @@ def test_default_model_is_still_served() -> None:
 async def test_served_model_passes() -> None:
     client = _client()
 
-    await ensure_model_served(client, DEFAULT_NLQ_MODEL)
+    assert await ensure_model_served(client, DEFAULT_NLQ_MODEL) is True
 
     assert client.models.retrieve.await_args.args == (DEFAULT_NLQ_MODEL,)
 
 
 @pytest.mark.asyncio
-async def test_unserved_model_is_refused() -> None:
+async def test_unknown_model_turns_ask_off_and_does_not_raise() -> None:
     client = _client(side_effect=_status_error(NotFoundError, 404))
 
-    with pytest.raises(RuntimeError, match=r"claude-sonnet-4-20250514.*not served"):
-        await ensure_model_served(client, "claude-sonnet-4-20250514")
+    with patch("api.nlq.model_check.logger") as logger:
+        assert await ensure_model_served(client, "claude-sonnet-4-20250514") is False
+
+    assert logger.error.call_args.kwargs["model"] == "claude-sonnet-4-20250514"
+    assert logger.error.call_args.kwargs["reason"] == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_retired_model_turns_ask_off() -> None:
+    """The Models API keeps a retired model in the catalogue: retrieve succeeds with ``lifecycle: retired``."""
+    client = _client(return_value=MagicMock(lifecycle="retired", retires_at=None))
+
+    with patch("api.nlq.model_check.logger") as logger:
+        assert await ensure_model_served(client, "claude-3-haiku-20240307") is False
+
+    assert logger.error.call_args.kwargs["reason"] == "retired"
+
+
+@pytest.mark.asyncio
+async def test_deprecated_model_stays_on_with_a_warning_naming_the_retirement_date() -> None:
+    client = _client(return_value=MagicMock(lifecycle="deprecated", retires_at=datetime(2027, 3, 1, tzinfo=UTC)))
+
+    with patch("api.nlq.model_check.logger") as logger:
+        assert await ensure_model_served(client, "claude-old") is True
+
+    assert logger.warning.call_args.kwargs == {"model": "claude-old", "retires_at": "2027-03-01T00:00:00+00:00"}
+    logger.error.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_active_model_logs_nothing() -> None:
+    client = _client(return_value=MagicMock(lifecycle="active", retires_at=None))
+
+    with patch("api.nlq.model_check.logger") as logger:
+        assert await ensure_model_served(client, DEFAULT_NLQ_MODEL) is True
+
+    logger.warning.assert_not_called()
+    logger.error.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -66,7 +103,7 @@ async def test_unserved_model_is_refused() -> None:
 )
 async def test_failure_that_says_nothing_about_the_model_does_not_stop_startup(failure: Exception) -> None:
     with patch("api.nlq.model_check.logger") as logger:
-        await ensure_model_served(_client(side_effect=failure), DEFAULT_NLQ_MODEL)
+        assert await ensure_model_served(_client(side_effect=failure), DEFAULT_NLQ_MODEL) is True
 
     assert logger.error.call_args.kwargs == {"model": DEFAULT_NLQ_MODEL, "error_type": type(failure).__name__}
 
